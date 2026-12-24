@@ -68,7 +68,7 @@ fn vs_main(
     let aspect = u.time_and_wind.z;
     let px = u.parallax_and_cfg.xy;
 
-    // ~38% of instances become glowing warm fireflies at dusk & night
+    // ~36% of instances become delicate, poetic fireflies at dusk & night
     let is_firefly = (iid % 8u) < 3u;
     var uv: vec2<f32>;
     var size: f32;
@@ -78,36 +78,39 @@ fn vs_main(
     var tumble = 1.0;
 
     if is_firefly {
+        // Keep firefly count restrained & poetic: hide ~30% and vary sizes for genuine depth-of-field
+        let keep = select(1.0, 0.0, seed_b < 0.30);
         let base_x = fract(
-            seed_a * 0.94 + 0.03
-            + sin(t * (0.14 + seed_c * 0.14) + seed_b * 6.283) * 0.055
-            + t * 0.006 * (seed_c - 0.5)
+            seed_a * 0.90 + 0.05
+            + sin(t * (0.14 + seed_c * 0.14) + seed_b * 6.283) * 0.048
+            + t * 0.005 * (seed_c - 0.5)
         );
-        // Hover organically over the hillside and flanking flowers
-        let base_y = 0.42 + seed_b * 0.52 + cos(t * (0.26 + seed_a * 0.22) + seed_c * 6.283) * 0.035;
-        uv = vec2<f32>(base_x, base_y) + px * (0.14 + seed_c * 0.26);
-        let pulse = pow(max(sin(t * (1.1 + seed_a * 1.8) + seed_b * 18.0) * 0.5 + 0.5, 0.0), 2.4);
-        size = 0.015 + seed_c * 0.019;
-        col = mix(vec3<f32>(1.0, 0.78, 0.34), vec3<f32>(0.86, 0.96, 0.54), seed_a * 0.30);
-        alpha = u.astro_and_particles.z * pulse * (0.38 + seed_c * 0.58);
+        // Hover mostly inside the valley & lower flanking vines (avoid peppering the sky)
+        let base_y = 0.48 + seed_b * 0.46 + cos(t * (0.24 + seed_a * 0.22) + seed_c * 6.283) * 0.028;
+        uv = vec2<f32>(base_x, base_y) + px * (0.12 + seed_c * 0.28);
+        let pulse = pow(max(sin(t * (0.95 + seed_a * 1.9) + seed_b * 18.0) * 0.5 + 0.5, 0.0), 3.0);
+        // Mix pinpoint distant sparks with very few soft closer bokeh orbs
+        let near_bokeh = pow(seed_c, 2.2);
+        size = mix(0.007, 0.022, near_bokeh);
+        col = mix(vec3<f32>(1.0, 0.78, 0.34), vec3<f32>(0.90, 0.96, 0.56), seed_a * 0.22);
+        alpha = u.astro_and_particles.z * keep * pulse * mix(0.45, 0.78, 1.0 - near_bokeh * 0.45);
         rot = 0.0;
     } else {
-        // Fewer, larger, more graceful drifting flower petals swept gently diagonally by wind
-        let fall_speed = 0.030 + seed_b * 0.034;
-        let drift_speed = (0.042 + seed_a * 0.042) * (0.55 + wind * 0.78);
-        let x = fract(seed_a + t * drift_speed + sin(t * (0.85 + seed_c * 0.9) + seed_b * 12.0) * 0.024);
+        // Sparse, graceful tumbling flower petals swept diagonally by the wind
+        let fall_speed = 0.028 + seed_b * 0.032;
+        let drift_speed = (0.040 + seed_a * 0.040) * (0.55 + wind * 0.78);
+        let x = fract(seed_a + t * drift_speed + sin(t * (0.85 + seed_c * 0.9) + seed_b * 12.0) * 0.022);
         let y = fract(seed_b + t * fall_speed);
         uv = vec2<f32>(x, y) + px * (0.18 + seed_c * 0.28);
-        size = 0.0085 + seed_c * 0.0125;
-        let lit = clamp(u.ambient_color.rgb * 0.9 + u.sun_color.rgb * 0.85, vec3<f32>(0.25), vec3<f32>(1.2));
+        size = 0.0065 + pow(seed_c, 1.4) * 0.011;
+        let lit = clamp(u.ambient_color.rgb * 0.75 + u.sun_color.rgb * 0.95, vec3<f32>(0.18), vec3<f32>(1.25));
         col = petal_color(seed_a + seed_b) * lit;
-        let edge_fade = smoothstep(0.0, 0.10, y) * (1.0 - smoothstep(0.88, 1.0, y))
+        let edge_fade = smoothstep(0.0, 0.12, y) * (1.0 - smoothstep(0.86, 1.0, y))
             * smoothstep(0.0, 0.06, x) * (1.0 - smoothstep(0.94, 1.0, x));
-        // Keep petal density restrained and poetic (skip ~35% on dense tiers)
-        let keep = select(1.0, 0.0, seed_c < 0.22);
-        alpha = u.astro_and_particles.w * edge_fade * keep * (0.48 + seed_c * 0.42);
+        let keep = select(1.0, 0.0, seed_c < 0.46);
+        alpha = u.astro_and_particles.w * edge_fade * keep * (0.45 + seed_c * 0.42);
         rot = t * (1.2 + seed_c * 1.9) + seed_a * 6.283;
-        tumble = 0.42 + 0.58 * abs(cos(t * (1.6 + seed_a * 1.7) + seed_b * 9.0));
+        tumble = 0.36 + 0.64 * abs(cos(t * (1.6 + seed_a * 1.7) + seed_b * 9.0));
     }
 
     // Mouse breeze impulse deflects nearby petals and fireflies gracefully

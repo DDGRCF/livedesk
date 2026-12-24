@@ -1,15 +1,13 @@
-// 《风起的花坡》Cinematic Textured 2.5D Live-Relighting Shader
-// Works 100% in linear color space (`scene_tex` is `Rgba8UnormSrgb`, render target is sRGB):
-//   ZERO double-gamma! Preserves every painted brushstroke, dewdrop, and botanical detail.
-//
-// Features:
-//   - Cover-fit aspect-preserving framing with safe parallax margin (no black borders)
-//   - Depth-weighted 2.5D parallax (`fx_mask.A`) + natural wind wave & mouse brush-aside (`fx_mask.G`)
-//   - Real-time 5-period relighting (清晨 / 上午 / 下午 / 黄昏 / 夜晚)
-//   - Pseudo-normal directional brushstroke relief lighting
-//   - Flower petal dusk backlight SSS translucency & dawn dewdrop sparkle (`fx_mask.B`)
-//   - Flowing layered valley mist (256x256 tileable noise LUT) + slanting god rays
-//   - Open-sky stars & crescent moon at night (`fx_mask.R`) + faint distant mystery ember
+// 《风起的花坡》Cinema-Grade 2.5D Live-Relighting Shader
+// Pure linear color space (`scene_tex` is `Rgba8UnormSrgb`, target is sRGB):
+//   - Real filmic contrast curve (deep velvet shadows, luminous crisp highlights — NO milky haze!)
+//   - Unmistakably distinct theatrical color grading across all 5 periods:
+//       清晨 (cool sapphire shadows + peach-gold low sunbeams + glistening dewdrops)
+//       上午 (crisp airy emerald & luminous sapphire sky)
+//       下午 (rich honey-gold dappled sunlight & warm forest shadows)
+//       黄昏 (dramatic molten amber/rose-gold horizon + royal violet shadows + glowing rim petals)
+//       夜晚 (deep velvety midnight indigo + veiled slender crescent moon + twinkling stars + pinpoint castle lights)
+//   - Subtle 2.5D depth parallax (`fx_mask.A`) + wind wave & mouse brush-aside (`fx_mask.G`)
 
 struct SceneUniform {
     time_and_wind: vec4<f32>,       // x=time, y=wind, z=aspect, w=night_factor
@@ -74,7 +72,6 @@ fn lut_fbm(p: vec2<f32>) -> f32 {
     return n;
 }
 
-// Compute cursor brush-aside + breeze ripple displacement in UV space
 fn impulse_displace(uv: vec2<f32>, weight: f32) -> vec2<f32> {
     var d = vec2<f32>(0.0, 0.0);
     let aspect = u.time_and_wind.z;
@@ -95,26 +92,28 @@ fn impulse_displace(uv: vec2<f32>, weight: f32) -> vec2<f32> {
     return d;
 }
 
-// Cover-fit viewport UV into the artwork texture with gentle zoom margin so sway never hits border
 fn cover_uv(uv: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(scene_tex));
     let tex_aspect = dims.x / max(dims.y, 1.0);
     let view_aspect = u.time_and_wind.z;
-
     var scale = vec2<f32>(1.0, 1.0);
     if view_aspect > tex_aspect {
         scale.y = tex_aspect / view_aspect;
     } else {
         scale.x = view_aspect / tex_aspect;
     }
-    // 4.2% bleed margin for parallax + wind motion
     scale *= 0.958;
     return (uv - vec2<f32>(0.5)) * scale + vec2<f32>(0.5);
 }
 
-fn tone_map_soft(x: vec3<f32>) -> vec3<f32> {
-    // Gentle Filmic roll-off that preserves delicate painterly highlights without flattening shadows
-    return x / (x + vec3<f32>(0.68)) * 1.62;
+// ACES Filmic tone mapping: keeps shadows rich and velvety while smoothly rolling highlights
+fn tone_map_aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -132,23 +131,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sky_top_l = srgb_to_lin(u.sky_top.rgb);
     let sky_hor_l = srgb_to_lin(u.sky_horizon.rgb);
     let sun_l = srgb_to_lin(u.sun_color.rgb);
-    let amb_l = srgb_to_lin(u.ambient_color.rgb);
     let shd_l = srgb_to_lin(u.shadow_tint.rgb);
     let mist_l = srgb_to_lin(u.mist_color.rgb);
 
-    // 1. Sample control mask at unwarped cover UV
+    // Sample control mask & apply subtle depth parallax + organic wind waves + cursor brush
     let base_uv = cover_uv(uv);
     let m0 = textureSampleLevel(mask_tex, noise_samp, clamp(base_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
-    let sky_mask = m0.r;
-    let sway_mask = m0.g;
-    let flower_mask = m0.b;
     let depth = m0.a;
+    let sway_mask = m0.g;
 
-    // 2. Gentle 2.5D depth parallax + organic wind wave + mouse brush-aside displacement
     let par_offset = px * mix(0.012, 0.095, depth);
-    let wave_a = sin(uv.x * 7.5 - t * (1.25 + wind * 0.90) + uv.y * 3.8);
-    let wave_b = cos(uv.y * 5.2 + t * (0.95 + wind * 0.55) - uv.x * 4.1);
-    let gust_disp = vec2<f32>(wave_a * 0.0038 + wave_b * 0.0014, wave_b * 0.0018) * (0.35 + wind * 0.75) * sway_mask;
+    let wave_a = sin(uv.x * 7.2 - t * (1.20 + wind * 0.85) + uv.y * 3.5);
+    let wave_b = cos(uv.y * 5.0 + t * (0.90 + wind * 0.50) - uv.x * 3.8);
+    let gust_disp = vec2<f32>(wave_a * 0.0036 + wave_b * 0.0012, wave_b * 0.0016)
+        * (0.35 + wind * 0.72) * sway_mask;
     let brush_disp = impulse_displace(uv, sway_mask);
 
     let sample_uv = clamp(base_uv + par_offset + gust_disp + brush_disp, vec2<f32>(0.002), vec2<f32>(0.998));
@@ -156,124 +152,151 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let raw = textureSampleLevel(scene_tex, noise_samp, sample_uv, 0.0).rgb;
     let lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
 
-    // 3. Subtle pseudo-normal relief shading from painted luminance gradient
-    let eps = vec2<f32>(0.0022, 0.0022 * aspect);
+    // Subtle pseudo-normal painted relief shading
+    let eps = vec2<f32>(0.0020, 0.0020 * aspect);
     let lum_r = dot(textureSampleLevel(scene_tex, noise_samp, clamp(sample_uv + vec2<f32>(eps.x, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let lum_u = dot(textureSampleLevel(scene_tex, noise_samp, clamp(sample_uv - vec2<f32>(0.0, eps.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let grad = vec2<f32>(lum - lum_r, lum - lum_u) * 5.2;
-    let relief = clamp(dot(grad, light_dir), -0.35, 0.45);
+    let grad = vec2<f32>(lum - lum_r, lum - lum_u) * 5.8;
+    let relief = clamp(dot(grad, light_dir), -0.4, 0.5);
 
-    // 4. Five-period atmospheric relighting (linear space, preserving delicate painting contrast!)
-    //    Daytime (morning/afternoon) keeps the painting luminous and faithful;
-    //    Dawn warms highlights + cool misty shadows;
-    //    Dusk adds dramatic rose-gold rim & lavender shadows;
-    //    Night shifts smoothly into velvety moonlit indigo WITHOUT crushing flowers to black!
-    let day_weight = 1.0 - night;
-    let period_tint = mix(
-        mix(vec3<f32>(0.96, 0.99, 1.02), sun_l * 1.45 + vec3<f32>(0.32), 0.34),
-        mix(shd_l * 1.65 + vec3<f32>(0.025, 0.042, 0.095), vec3<f32>(0.16, 0.24, 0.46), 0.35),
+    // ------------------------------------------------------------------
+    // Split-tone cinematic 5-period relighting (DISTINCT per time of day!)
+    //   Shadows take cool/rich period tint; highlights catch vivid sun/moon color!
+    // ------------------------------------------------------------------
+    let shadow_w = 1.0 - smoothstep(0.06, 0.46, lum);
+    let highlight_w = smoothstep(0.24, 0.85, lum);
+    // Dusk/dawn strength: peaks sharply around 6:30 and 18:30 (where god_ray_strength is high & night is low-mid)
+    let golden_factor = clamp((u.sun_color.w - 0.50) * 2.1, 0.0, 1.0) * (1.0 - smoothstep(0.50, 0.90, night));
+
+    // Base shadow/highlight split-grade (preserves velvet darks & gives unmistakable per-period mood!)
+    let shadow_grade = mix(
+        mix(vec3<f32>(0.68, 0.84, 0.94), shd_l * 1.9 + vec3<f32>(0.02, 0.025, 0.05), 0.72),
+        vec3<f32>(0.035, 0.058, 0.145),
+        night,
+    );
+    let high_grade = mix(
+        mix(vec3<f32>(0.98, 1.04, 1.08), sun_l * 1.55 + vec3<f32>(0.12), 0.78),
+        vec3<f32>(0.24, 0.35, 0.60),
         night,
     );
 
-    var col = raw * period_tint;
+    // Apply split-tone + unmistakable dusk/dawn temperature separation
+    let dawn_cool = smoothstep(0.65, 0.95, u.shadow_tint.w) * (1.0 - night);
+    var col = raw * mix(shadow_grade, high_grade, smoothstep(0.06, 0.68, lum));
+    col = mix(col, col * vec3<f32>(0.84, 0.94, 1.18), dawn_cool * shadow_w * 0.55);
+    col = mix(col, col * (vec3<f32>(1.18, 0.64, 0.56) + sun_l * 0.65), golden_factor * (0.34 + 0.38 * highlight_w) * (1.0 - dawn_cool * 0.72));
 
-    // Gentle directional sunlight / moonlight bounce on painted texture relief
-    let light_gain = mix(0.28, 0.14, night);
-    col += raw * sun_l * max(relief, 0.0) * light_gain * (1.0 - m.r * 0.7);
+    // Preserve velvet chiaroscuro without crushing flowers
+    col *= mix(1.0, 0.84, shadow_w * (0.35 + 0.45 * night));
 
-    // Delicate dappled sunlight slowly gliding across the meadow during daytime/afternoon
-    let dap_n = lut_noise(vec2<f32>(uv.x * 1.85 + t * 0.012, uv.y * 2.2 - t * 0.006));
-    let dappled = smoothstep(0.45, 0.80, dap_n) * (1.0 - m.r) * day_weight * (1.0 - u.sun_color.w * 0.35);
-    col += raw * sun_l * dappled * 0.24;
+    // Directional brushstroke relief bounce
+    col += raw * sun_l * max(relief, 0.0) * mix(0.42, 0.22, night) * (1.0 - m.r * 0.7);
 
-    // Flower petal magic: soft backlight SSS glow at dawn/dusk + gentle moonlit visibility at night!
-    let sss = raw * sun_l * m.b * u.ambient_color.w * (0.22 + 0.26 * (1.0 - night));
-    col += sss;
+    // Shimmering dappled sunlight drifting gently across the meadow in daytime
+    let dap_n = lut_noise(vec2<f32>(uv.x * 1.9 + t * 0.012, uv.y * 2.3 - t * 0.006));
+    let dappled = smoothstep(0.46, 0.82, dap_n) * (1.0 - m.r) * (1.0 - night);
+    col += raw * sun_l * dappled * 0.32;
+
+    // Velvety flower petal backlight SSS at dawn/dusk + gentle moonlit silver glow at night
+    col += raw * sun_l * m.b * u.ambient_color.w * (0.28 + 0.38 * golden_factor) * (1.0 - night * 0.75);
     if night > 0.05 {
-        // Keep foreground roses/peonies softly ethereal under silver moonlight
-        let moon_rim = max(relief, 0.0) * m.b * vec3<f32>(0.22, 0.32, 0.56) * night;
-        col += raw * vec3<f32>(0.14, 0.19, 0.32) * m.b * night + moon_rim * 0.38;
+        let petal_lift = raw * vec3<f32>(0.20, 0.26, 0.42) * m.b * night * 0.72;
+        let moon_rim = max(relief, 0.0) * m.b * vec3<f32>(0.26, 0.36, 0.62) * night * 0.45;
+        col += petal_lift + moon_rim;
     }
 
-    // 5. Open-sky atmosphere transformation (stars, moon, aurora-soft dusk/dawn gradient)
-    let sky_grad = mix(sky_top_l, sky_hor_l, smoothstep(0.0, 0.52, uv.y));
-    let sky_blend = m.r * mix(0.30, 0.76, max(night, u.sun_color.w * 0.48));
-    col = mix(col, sky_grad * (0.65 + 0.55 * lum), sky_blend);
+    // ------------------------------------------------------------------
+    // Dramatic open-sky transformation (dawn peach / midday sapphire / dusk violet-amber / night indigo)
+    // ------------------------------------------------------------------
+    let sky_grad = mix(sky_top_l, sky_hor_l, pow(smoothstep(0.0, 0.56, uv.y), 1.15));
+    let sky_blend = m.r * clamp(0.42 + night * 0.46 + golden_factor * 0.40, 0.0, 0.88);
+    // Modulate sky gradient by original cloud texture luminance so painted clouds stay rich & volumetric!
+    col = mix(col, sky_grad * (0.38 + 1.05 * lum), sky_blend);
 
-    // Soft sun / moon atmospheric halo behind distant hills
+    // Sun / moon atmospheric halo behind distant misty hills
     var d_disc = uv - disc_pos;
     d_disc.x *= aspect;
     let disc_dist = length(d_disc);
-    let glow_mask = smoothstep(0.75, 0.15, uv.y) * (0.38 + 0.62 * m.r);
-    col += sun_l * exp(-disc_dist * 2.8) * u.sky_top.w * glow_mask * mix(0.34, 0.16, night);
+    let glow_mask = smoothstep(0.76, 0.14, uv.y) * (0.25 + 0.75 * m.r);
+    col += sun_l * exp(-disc_dist * 2.4) * u.sky_top.w * glow_mask * mix(0.55, 0.14, night);
 
-    // Soft crescent moon peeking gently through open night sky
-    if u.astro_and_particles.x > 0.02 && m.r > 0.25 {
-        let moon_r = 0.036;
-        let moon = 1.0 - smoothstep(moon_r * 0.80, moon_r * 1.08, disc_dist);
-        let cut = length(d_disc - vec2<f32>(moon_r * 0.44, -moon_r * 0.14));
-        let crescent = moon * smoothstep(moon_r * 0.70, moon_r * 0.96, cut);
-        col += srgb_to_lin(vec3<f32>(0.93, 0.96, 1.0)) * crescent * u.astro_and_particles.x * m.r * 0.92;
+    // Veiled, delicate slender crescent moon seamlessly blended behind wispy night clouds
+    if u.astro_and_particles.x > 0.02 && m.r > 0.18 {
+        let moon_r = 0.032;
+        let moon = 1.0 - smoothstep(moon_r * 0.78, moon_r * 1.08, disc_dist);
+        let cut = length(d_disc - vec2<f32>(moon_r * 0.38, -moon_r * 0.12));
+        let crescent = moon * smoothstep(moon_r * 0.68, moon_r * 0.96, cut);
+        let cloud_veil = 0.55 + 0.45 * lut_noise(vec2<f32>(uv.x * 2.4 + t * 0.006, uv.y * 3.0));
+        let halo = exp(-disc_dist * 10.5) * 0.24 + exp(-disc_dist * 3.5) * 0.06;
+        let moon_col = srgb_to_lin(vec3<f32>(0.88, 0.93, 1.0));
+        col += moon_col * (crescent * 0.72 + halo) * cloud_veil * u.astro_and_particles.x * m.r;
     }
 
-    // Delicate twinkling stars only inside open sky mask at night
+    // Fine delicate twinkling stars only inside open night sky
     if u.astro_and_particles.y > 0.02 && m.r > 0.35 && uv.y < 0.52 {
-        let star_grid = floor(uv * vec2<f32>(128.0 * aspect, 86.0));
+        let star_grid = floor(uv * vec2<f32>(148.0 * aspect, 98.0));
         let sr = hash21(star_grid);
-        if sr > 0.985 {
-            let cell = fract(uv * vec2<f32>(128.0 * aspect, 86.0)) - 0.5;
-            let twinkle = 0.52 + 0.48 * sin(t * (1.7 + sr * 4.2) + sr * 60.0);
-            let s = exp(-dot(cell, cell) * 72.0) * twinkle;
-            let fade = m.r * (1.0 - smoothstep(0.24, 0.50, uv.y));
-            col += vec3<f32>(0.78, 0.86, 1.0) * s * fade * u.astro_and_particles.y * 0.95;
+        if sr > 0.986 {
+            let cell = fract(uv * vec2<f32>(148.0 * aspect, 98.0)) - 0.5;
+            let twinkle = 0.48 + 0.52 * sin(t * (1.7 + sr * 4.5) + sr * 60.0);
+            let s = exp(-dot(cell, cell) * 90.0) * twinkle;
+            let fade = m.r * (1.0 - smoothstep(0.24, 0.48, uv.y));
+            col += vec3<f32>(0.82, 0.89, 1.0) * s * fade * u.astro_and_particles.y * 0.88;
         }
     }
 
-    // 6. Flowing ethereal valley mist ribbons (256x256 tileable noise LUT, zero heavy ALU!)
+    // Restrained, silky drifting valley mist ribbons (NO milky wash over foreground!)
     let mist_uv_a = vec2<f32>(uv.x * 1.25 + t * 0.015 * (0.6 + wind * 0.45) + px.x * 0.05, uv.y * 1.7 + 0.15);
     let mist_uv_b = vec2<f32>(uv.x * 1.90 - t * 0.011 * (0.6 + wind * 0.45) + px.x * 0.08, uv.y * 2.1 + 0.55);
     let mist_n = lut_fbm(mist_uv_a) * 0.65 + lut_noise(mist_uv_b) * 0.35;
-    let valley_band = exp(-pow((uv.y - 0.50) / 0.17, 2.0)) * (1.0 - m.a * 0.72);
-    let mist_alpha = clamp(mist_n * valley_band * u.mist_color.w * 0.36, 0.0, 0.42);
+    let valley_band = exp(-pow((uv.y - 0.49) / 0.13, 2.0)) * (1.0 - smoothstep(0.25, 0.82, m.a));
+    let mist_alpha = clamp(mist_n * valley_band * u.mist_color.w * 0.28, 0.0, 0.30);
     col = mix(col, mist_l, mist_alpha);
 
-    // Subtle slanting golden/rose god rays during dawn, afternoon & dusk
+    // Sculpted slanting golden/rose god rays during dawn & dusk
     let ray_str = u.sun_color.w;
     if ray_str > 0.04 {
-        let ray_proj = (uv.x - disc_pos.x) * 0.85 - (uv.y - disc_pos.y) * (disc_pos.x - 0.5) * 1.1;
-        let rays = pow(max(sin(ray_proj * 22.0 + t * 0.14) * 0.5 + 0.5, 0.0), 4.5)
-            * exp(-abs(uv.x - disc_pos.x) * 1.35)
-            * (1.0 - smoothstep(0.18, 0.88, uv.y));
-        col += sun_l * rays * ray_str * mix(0.20, 0.05, night);
+        let ray_proj = (uv.x - disc_pos.x) * 0.82 - (uv.y - disc_pos.y) * (disc_pos.x - 0.5) * 1.08;
+        let rays = pow(max(sin(ray_proj * 20.0 + t * 0.12) * 0.5 + 0.5, 0.0), 5.0)
+            * exp(-abs(uv.x - disc_pos.x) * 1.25)
+            * (1.0 - smoothstep(0.20, 0.86, uv.y));
+        col += sun_l * rays * ray_str * mix(0.28, 0.04, night);
     }
 
-    // 7. Delicate morning dewdrop sparkles glinting softly on lit flower highlights
+    // Crisp dawn/morning dewdrop micro-sparkles on sunlit petals
     let dew_amt = u.shadow_tint.w;
-    if dew_amt > 0.15 && m.b > 0.25 {
-        let dg = floor(uv * vec2<f32>(92.0 * aspect, 58.0));
+    if dew_amt > 0.15 && m.b > 0.22 {
+        let dg = floor(uv * vec2<f32>(104.0 * aspect, 66.0));
         let dr = hash21(dg);
         if dr > 0.968 {
-            let cell = fract(uv * vec2<f32>(92.0 * aspect, 58.0)) - 0.5;
-            let glint = pow(max(sin(t * (2.6 + dr * 3.0) + dr * 40.0) * 0.5 + 0.5, 0.0), 8.0);
-            let sp = exp(-dot(cell, cell) * 110.0) * glint * m.b * smoothstep(0.18, 0.55, lum);
-            col += sun_l * sp * dew_amt * 0.85;
+            let cell = fract(uv * vec2<f32>(104.0 * aspect, 66.0)) - 0.5;
+            let glint = pow(max(sin(t * (2.6 + dr * 3.0) + dr * 40.0) * 0.5 + 0.5, 0.0), 9.0);
+            let sp = exp(-dot(cell, cell) * 130.0) * glint * m.b * smoothstep(0.16, 0.52, lum);
+            col += sun_l * sp * dew_amt * 0.95;
         }
     }
 
-    // 8. Faint mysterious distant castle/manor candlelight hidden deep inside the valley mist
+    // Ultra-subtle pinpoint warm castle window lights inside the distant baroque chateau (~0.630, 0.305)
     let ember_amt = u.parallax_and_cfg.w;
-    if ember_amt > 0.01 {
-        let epos = vec2<f32>(0.642, 0.405) + px * 0.018;
-        var ed = uv - epos;
-        ed.x *= aspect;
-        let pulse = 0.72 + 0.28 * sin(t * 1.35) * sin(t * 0.57 + 1.4);
-        let eglow = exp(-dot(ed, ed) * 480.0) * 0.30 + exp(-dot(ed, ed) * 6500.0) * 0.95;
-        col += srgb_to_lin(vec3<f32>(1.0, 0.72, 0.34)) * eglow * pulse * ember_amt * (0.08 + 0.92 * night);
+    if ember_amt > 0.01 && night > 0.15 {
+        let flicker_a = 0.74 + 0.26 * sin(t * 1.55) * sin(t * 0.67 + 0.8);
+        let flicker_b = 0.68 + 0.32 * sin(t * 1.92 + 2.1);
+        let w1 = uv - (vec2<f32>(0.622, 0.312) + px * 0.014);
+        let w2 = uv - (vec2<f32>(0.636, 0.308) + px * 0.014);
+        let w3 = uv - (vec2<f32>(0.629, 0.295) + px * 0.014);
+        let a = vec2<f32>(w1.x * aspect, w1.y);
+        let b = vec2<f32>(w2.x * aspect, w2.y);
+        let c = vec2<f32>(w3.x * aspect, w3.y);
+        let pin = exp(-dot(a, a) * 28000.0) * flicker_a
+            + exp(-dot(b, b) * 34000.0) * flicker_b
+            + exp(-dot(c, c) * 38000.0) * flicker_a * 0.82;
+        let aura = exp(-dot(a, a) * 2400.0) * 0.08;
+        col += srgb_to_lin(vec3<f32>(1.0, 0.74, 0.36)) * (pin * 0.90 + aura) * ember_amt * night;
     }
 
-    // 9. Soft vignette & exposure polish (linear -> hardware sRGB encodes cleanly ONCE!)
+    // Cinematic subtle vignette & ACES Filmic finish (linear -> hardware sRGB encodes once!)
     let vp = uv - vec2<f32>(0.5, 0.48);
-    let vign = 1.0 - smoothstep(0.45, 0.98, length(vp * vec2<f32>(1.05, 1.0))) * mix(0.18, 0.34, night);
-    col = tone_map_soft(max(col, vec3<f32>(0.0)) * vign * mix(0.95, 0.82, night) * u.sky_horizon.w);
+    let vign = 1.0 - smoothstep(0.42, 0.98, length(vp * vec2<f32>(1.06, 1.0))) * mix(0.22, 0.38, night);
+    col = tone_map_aces(max(col, vec3<f32>(0.0)) * vign * mix(1.32, 1.38, night) * u.sky_horizon.w);
     return vec4<f32>(col, 1.0);
 }
