@@ -56,6 +56,7 @@ struct CliArgs {
     time_speed_override: Option<f32>,
     tier_override: Option<AdapterPreference>,
     snapshot_path: Option<String>,
+    demo_interaction_dir: Option<String>,
     max_frames: Option<u64>,
 }
 
@@ -66,6 +67,7 @@ fn parse_args() -> CliArgs {
         time_speed_override: None,
         tier_override: None,
         snapshot_path: None,
+        demo_interaction_dir: None,
         max_frames: None,
     };
     let mut it = std::env::args().skip(1);
@@ -95,6 +97,9 @@ fn parse_args() -> CliArgs {
             }
             "--snapshot" => {
                 args.snapshot_path = it.next();
+            }
+            "--demo-interaction" => {
+                args.demo_interaction_dir = it.next();
             }
             "--frames" => {
                 if let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) {
@@ -513,6 +518,34 @@ fn main() {
 
     if let Some(pref) = cli.tier_override {
         cfg.adapter_preference = pref;
+    }
+
+    // Headless interaction demo sequence (renders real GPU wind-sway & cursor-brush frames).
+    if let Some(dir) = cli.demo_interaction_dir.take() {
+        match Renderer::render_interaction_demo_dir(
+            &dir,
+            1280,
+            720,
+            cfg.adapter_preference,
+            24,
+            8.5,
+            cfg.distant_mystery_glow,
+        ) {
+            Ok((info, tier, count)) => {
+                log::info!(
+                    "互动演示帧序列已输出至 {} | 共 {} 帧 | 渲染器={} ({})",
+                    dir,
+                    count,
+                    info.name,
+                    tier.label()
+                );
+            }
+            Err(e) => {
+                log::error!("互动演示渲染失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
 
     // Headless offscreen snapshot mode (works on Linux/CI with no compositor required).

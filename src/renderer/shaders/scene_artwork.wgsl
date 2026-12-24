@@ -85,7 +85,7 @@ fn impulse_displace(uv: vec2<f32>, weight: f32) -> vec2<f32> {
             let push = imp.z * ring * weight;
             if dist > 0.001 {
                 let dir = delta / dist;
-                d += vec2<f32>(dir.x / aspect, dir.y) * push * 0.022;
+                d += vec2<f32>(dir.x / aspect, dir.y) * push * 0.044;
             }
         }
     }
@@ -102,7 +102,7 @@ fn cover_uv(uv: vec2<f32>) -> vec2<f32> {
     } else {
         scale.x = view_aspect / tex_aspect;
     }
-    scale *= 0.958;
+    scale *= 0.942;
     return (uv - vec2<f32>(0.5)) * scale + vec2<f32>(0.5);
 }
 
@@ -140,12 +140,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let depth = m0.a;
     let sway_mask = m0.g;
 
-    let par_offset = px * mix(0.012, 0.095, depth);
-    let wave_a = sin(uv.x * 7.2 - t * (1.20 + wind * 0.85) + uv.y * 3.5);
-    let wave_b = cos(uv.y * 5.0 + t * (0.90 + wind * 0.50) - uv.x * 3.8);
-    let gust_disp = vec2<f32>(wave_a * 0.0036 + wave_b * 0.0012, wave_b * 0.0016)
-        * (0.35 + wind * 0.72) * sway_mask;
-    let brush_disp = impulse_displace(uv, sway_mask);
+    let par_offset = px * mix(0.010, 0.115, depth);
+    // Noticeable, organic wind sway: gentle rolling gusts + individual botanical flutter.
+    // Sky & distant chateau stay anchored (`sway_mask` ~ 0); foreground roses/peonies/ferns breathe vividly!
+    let sway_curve = pow(clamp(sway_mask, 0.0, 1.0), 1.15);
+    let wave_a = sin(uv.x * 6.8 - t * (1.45 + wind * 0.95) + uv.y * 3.4);
+    let wave_b = cos(uv.y * 6.2 + t * (1.15 + wind * 0.65) - uv.x * 4.5);
+    let micro = sin(uv.x * 19.0 + uv.y * 14.0 + t * (2.8 + wind * 1.4)) * 0.25;
+    let gust_disp = vec2<f32>(
+        (wave_a * 0.0078 + wave_b * 0.0026 + micro * 0.0022),
+        (wave_b * 0.0032 - wave_a * 0.0014),
+    ) * (0.42 + wind * 0.85) * sway_curve;
+    let brush_disp = impulse_displace(uv, sway_curve);
 
     let sample_uv = clamp(base_uv + par_offset + gust_disp + brush_disp, vec2<f32>(0.002), vec2<f32>(0.998));
     let m = textureSampleLevel(mask_tex, noise_samp, sample_uv, 0.0);

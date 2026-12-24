@@ -1126,4 +1126,302 @@ impl Renderer {
         ];
         Ok((info, tier, avg_rgb))
     }
+
+    /// Headless multi-frame interaction demo sequence (reuses one GPU device/pipeline).
+    /// Demonstrates: rolling wind swaying the flowers -> cursor brushing left roses ->
+    /// cursor brushing right hydrangeas + click breeze ripple -> smooth dusk->night drift.
+    pub fn render_interaction_demo_dir(
+        dir: &str,
+        width: u32,
+        height: u32,
+        pref: AdapterPreference,
+        fps: u32,
+        duration_secs: f32,
+        distant_ember_enabled: bool,
+    ) -> Result<(AdapterInfo, RenderTier, u32), String> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建演示目录失败: {e}"))?;
+
+        #[cfg(windows)]
+        let backends = Backends::DX12 | Backends::VULKAN;
+        #[cfg(not(windows))]
+        let backends = Backends::VULKAN;
+
+        let instance = Instance::new(&InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let mut candidates = instance.enumerate_adapters(backends);
+        candidates.sort_by_key(|a| {
+            let info = a.get_info();
+            (
+                device_type_rank(info.device_type, pref).unwrap_or(250),
+                backend_rank(info.backend),
+            )
+        });
+        let adapter = candidates
+            .into_iter()
+            .find(|a| device_type_rank(a.get_info().device_type, pref).is_some())
+            .ok_or_else(|| "无可用离屏渲染适配器".to_string())?;
+        let info = adapter.get_info();
+        let tier = tier_for_device_type(info.device_type);
+
+        let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let (device, queue) = block_on(adapter.request_device(
+            &DeviceDescriptor {
+                label: Some("livedesk-demo"),
+                required_features: Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .map_err(|e| format!("离屏设备初始化失败: {e}"))?;
+
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&TextureDescriptor {
+            label: Some("demo-target"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("demo-uniform"),
+            size: std::mem::size_of::<SceneUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let loaded_scene = assets::load_scene_for_tier(tier);
+        let (bgl, bg, scene_shader_src, _) =
+            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("demo-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("scene-wgsl"),
+            source: ShaderSource::Wgsl(scene_shader_src.into()),
+        });
+        let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("particles-wgsl"),
+            source: ShaderSource::Wgsl(include_str!("shaders/particles.wgsl").into()),
+        });
+        let scene_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("demo-scene"),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let particle_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("demo-particles"),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &particle_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unpadded_bpr = width * 4;
+        let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("demo-readback"),
+            size: (padded_bpr * height) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let total_frames = (fps as f32 * duration_secs).round().max(1.0) as u32;
+        let dt = 1.0 / fps.max(1) as f32;
+        let mut wind = crate::scene::wind::WindState::new();
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        let mut csv = std::fs::File::create(format!("{dir}/cursor.csv"))
+            .map_err(|e| format!("创建 cursor.csv 失败: {e}"))?;
+        let mut clicked_left = false;
+        let mut clicked_right = false;
+
+        for f in 0..total_frames {
+            let t = f as f32 * dt;
+            let mut show_cursor = 0u8;
+            let mut click_flag = 0u8;
+            let mut cx = 0.5f32;
+            let mut cy = 0.5f32;
+
+            // Choreographed real user interaction timeline (8s):
+            //  0.0..2.0s  Pure wind waves swaying the flowers & vines (dusk 18:25)
+            //  2.0..4.4s  Cursor sweeps through left roses/peonies + clicks ripple at 3.2s
+            //  4.4..6.6s  Cursor sweeps across right hydrangeas/poppies + clicks ripple at 5.5s
+            //  6.6..8.5s  Smooth evening transition toward twilight (19:35) with fireflies glowing
+            if (2.0..6.6).contains(&t) {
+                show_cursor = 1;
+                if t < 4.4 {
+                    let u = (t - 2.0) / 2.4;
+                    cx = 0.08 + u * 0.30 + (u * std::f32::consts::PI * 2.0).sin() * 0.05;
+                    cy = 0.84 - (u * std::f32::consts::PI).sin() * 0.22;
+                    if !clicked_left && t >= 3.2 {
+                        clicked_left = true;
+                        click_flag = 1;
+                        wind.trigger_ripple(cx, cy);
+                    }
+                } else {
+                    let u = (t - 4.4) / 2.2;
+                    cx = 0.38 + u * 0.52;
+                    cy = 0.78 - (u * std::f32::consts::PI * 2.0).sin() * 0.14;
+                    if !clicked_right && t >= 5.5 {
+                        clicked_right = true;
+                        click_flag = 1;
+                        wind.trigger_ripple(cx, cy);
+                    }
+                }
+                wind.set_cursor(cx, cy);
+            } else if t >= 6.6 {
+                show_cursor = 0;
+                wind.set_cursor(0.55, 0.52);
+            }
+
+            let wind_val = wind.update(dt, 1.35);
+            let hour = 18.4 + ((t - 5.0).max(0.0) / 3.5).clamp(0.0, 1.0) * 1.35;
+            let light = crate::scene::time_of_day::evaluate(hour);
+
+            let uniform = SceneUniform::from_state(
+                t,
+                wind_val,
+                width as f32 / height as f32,
+                wind.parallax_offset(0.28),
+                tier.quality_level(),
+                distant_ember_enabled,
+                &light,
+                wind.packed_impulses(),
+            );
+            queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("demo-enc"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("demo-pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Color::BLACK),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(0, &bg, &[]);
+                pass.set_pipeline(&scene_pipeline);
+                pass.draw(0..3, 0..1);
+                pass.set_pipeline(&particle_pipeline);
+                pass.draw(0..6, 0..tier.particle_count());
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(height),
+                    },
+                },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device.poll(wgpu::Maintain::Wait);
+            rx.recv()
+                .map_err(|_| "回读通道关闭".to_string())?
+                .map_err(|e| format!("映射回读缓冲失败: {e}"))?;
+
+            let data = slice.get_mapped_range();
+            let mut dst = 0usize;
+            for y in 0..height {
+                let row = &data[(y * padded_bpr) as usize..(y * padded_bpr + unpadded_bpr) as usize];
+                for x in 0..width {
+                    let i = (x * 4) as usize;
+                    rgb[dst] = row[i];
+                    rgb[dst + 1] = row[i + 1];
+                    rgb[dst + 2] = row[i + 2];
+                    dst += 3;
+                }
+            }
+            drop(data);
+            readback.unmap();
+
+            let mut file = std::fs::File::create(format!("{dir}/f_{f:04}.ppm"))
+                .map_err(|e| e.to_string())?;
+            write!(file, "P6\n{width} {height}\n255\n").map_err(|e| e.to_string())?;
+            file.write_all(&rgb).map_err(|e| e.to_string())?;
+            writeln!(csv, "{f},{t:.3},{show_cursor},{cx:.4},{cy:.4},{click_flag},{hour:.3}")
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok((info, tier, total_frames))
+    }
 }

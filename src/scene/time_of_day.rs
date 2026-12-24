@@ -299,11 +299,12 @@ pub fn evaluate(hour: f32) -> LightingParams {
     let moon_x = lerp(0.76, 0.24, moon_progress);
     let moon_y = 0.40 - (moon_progress * std::f32::consts::PI).sin() * 0.23;
 
-    let disc_pos = if night_factor < 0.55 {
-        [sun_x, sun_y]
-    } else {
-        [moon_x, moon_y]
-    };
+    // Smoothly blend between sun and moon origin (zero sudden snap around dusk/dawn).
+    let disc_blend = smoothstep01((night_factor - 0.32) / 0.36);
+    let disc_pos = [
+        lerp(sun_x, moon_x, disc_blend),
+        lerp(sun_y, moon_y, disc_blend),
+    ];
 
     let dx = (disc_pos[0] - 0.5) * 1.4;
     let dy = (0.72 - disc_pos[1]).max(0.15);
