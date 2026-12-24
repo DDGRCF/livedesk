@@ -55,19 +55,24 @@ struct CliArgs {
     hour_override: Option<f32>,
     time_speed_override: Option<f32>,
     tier_override: Option<AdapterPreference>,
+    snapshot_path: Option<String>,
+    max_frames: Option<u64>,
 }
 
 fn parse_args() -> CliArgs {
     let mut args = CliArgs {
-        preview_window: !cfg!(windows),
+        preview_window: false,
         hour_override: None,
         time_speed_override: None,
         tier_override: None,
+        snapshot_path: None,
+        max_frames: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--preview" | "--windowed" => args.preview_window = true,
+            "--wallpaper" => args.preview_window = false,
             "--hour" => {
                 if let Some(v) = it.next().and_then(|s| s.parse::<f32>().ok()) {
                     args.hour_override = Some(v.rem_euclid(24.0));
@@ -88,14 +93,25 @@ fn parse_args() -> CliArgs {
                     };
                 }
             }
+            "--snapshot" => {
+                args.snapshot_path = it.next();
+            }
+            "--frames" => {
+                if let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) {
+                    args.max_frames = Some(v.max(1));
+                }
+            }
             "--help" | "-h" => {
                 println!(
-                    "livedesk 《风起的花坡》轻量互动桌面\n\
+                    "livedesk 《风起的花坡》轻量互动桌面 (Windows / Linux)\n\
                      用法: livedesk [选项]\n\
+                       --wallpaper            壁纸模式（默认：Win WorkerW / Linux X11 或 wlroots layer-shell）\n\
                        --preview              以窗口预览模式运行（不嵌入桌面）\n\
                        --hour <0..24>         固定预览某个时刻（如 6.5 / 18.5 / 23）\n\
                        --time-speed <倍速>    时间流逝倍速（如 1440 = 60秒体验完整一天）\n\
                        --tier <auto|igpu|cpu> 渲染适配器优先级（默认 auto: 独显→核显→软件）\n\
+                       --snapshot <path.ppm>  离屏渲染一帧为 PPM 快照（无需显示器，用于测试）\n\
+                       --frames <N>           渲染 N 帧后自动退出（用于压测/自检）\n\
                      预览按键:\n\
                        1-5 切换清晨/上午/下午/黄昏/夜晚 | 0/R 跟随系统时间 | T 快进一天\n\
                        Space 暂停/继续 | F 切换微风强度 | M 远方神秘微光 | Esc/Q 退出"
@@ -130,6 +146,7 @@ struct App {
     cursor_norm: (f32, f32),
     win_size: (u32, u32),
     strong_wind: bool,
+    frames_rendered: u64,
 }
 
 impl App {
@@ -161,6 +178,7 @@ impl App {
             cursor_norm: (0.5, 0.5),
             win_size: (1280, 720),
             strong_wind: false,
+            frames_rendered: 0,
         }
     }
 
@@ -244,10 +262,17 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("《风起的花坡》")
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_decorations(self.cli.preview_window);
+
+        let mut x11_desktop = false;
+        if !self.cli.preview_window {
+            let (updated, applied) = platform::prepare_wallpaper_window_attributes(attrs);
+            attrs = updated;
+            x11_desktop = applied;
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -258,7 +283,10 @@ impl ApplicationHandler for App {
             }
         };
 
-        if !self.cli.preview_window {
+        if x11_desktop {
+            self.wallpaper_mode = true;
+            log::info!("已启用 Linux X11 桌面壁纸模式 (_NET_WM_WINDOW_TYPE_DESKTOP)");
+        } else if !self.cli.preview_window {
             self.wallpaper_mode = platform::attach_as_wallpaper(&window);
             if self.wallpaper_mode {
                 log::info!("已成功嵌入 Windows 桌面 WorkerW 层");
@@ -432,6 +460,14 @@ impl ApplicationHandler for App {
                             self.handle_fallback_reinit();
                         }
                     }
+                } else if render_res.is_some() {
+                    self.frames_rendered += 1;
+                    if let Some(limit) = self.cli.max_frames {
+                        if self.frames_rendered >= limit {
+                            log::info!("已完成 {limit} 帧自检渲染，正常退出");
+                            event_loop.exit();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -472,8 +508,76 @@ impl ApplicationHandler for App {
 
 fn main() {
     init_logger();
-    let cfg = Config::load();
-    let cli = parse_args();
+    let mut cfg = Config::load();
+    let mut cli = parse_args();
+
+    if let Some(pref) = cli.tier_override {
+        cfg.adapter_preference = pref;
+    }
+
+    // Headless offscreen snapshot mode (works on Linux/CI with no compositor required).
+    if let Some(path) = cli.snapshot_path.take() {
+        let hour = cli
+            .hour_override
+            .or(cfg.fixed_hour)
+            .unwrap_or_else(time_of_day::current_local_hour);
+        match Renderer::render_snapshot_ppm(
+            &path,
+            1280,
+            720,
+            cfg.adapter_preference,
+            hour,
+            cfg.distant_mystery_glow,
+        ) {
+            Ok((info, tier, avg_rgb)) => {
+                log::info!(
+                    "快照已保存: {} | 时段={} ({:.2}h) | 渲染器={} ({}) | 平均RGB=({:.1}, {:.1}, {:.1})",
+                    path,
+                    time_of_day::period_name(hour),
+                    hour,
+                    info.name,
+                    tier.label(),
+                    avg_rgb[0],
+                    avg_rgb[1],
+                    avg_rgb[2]
+                );
+            }
+            Err(e) => {
+                log::error!("快照渲染失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // On Linux Wayland wallpaper mode, try native `wlr-layer-shell` Layer::Background first.
+    #[cfg(target_os = "linux")]
+    if !cli.preview_window {
+        let session = platform::linux::detect_session();
+        log::info!("检测到 Linux 会话: {}", session.label());
+        if session.is_wayland() {
+            let speed = cli.time_speed_override.unwrap_or(cfg.time_speed);
+            match platform::wayland_layer::run_wallpaper(
+                &cfg,
+                cli.hour_override,
+                speed,
+                cli.max_frames,
+            ) {
+                Ok(()) => return,
+                Err(platform::wayland_layer::LayerShellError::Unsupported) => {
+                    log::warn!(
+                        "当前 {} 合成器不支持 zwlr_layer_shell_v1，自动回退为窗口预览模式",
+                        session.label()
+                    );
+                    cli.preview_window = true;
+                }
+                Err(e) => {
+                    log::warn!("wlr-layer-shell 启动失败 ({e:?})，回退为窗口预览模式");
+                    cli.preview_window = true;
+                }
+            }
+        }
+    }
 
     let event_loop = match EventLoop::new() {
         Ok(el) => el,

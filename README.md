@@ -1,6 +1,6 @@
 # livedesk · 《风起的花坡》
 
-超轻量级 Rust + `wgpu` 互动童话桌面壁纸引擎（Windows 优先，Linux 可直接窗口预览）。
+超轻量级 Rust + `wgpu` 互动童话桌面壁纸引擎（支持 **Windows** 与 **Linux**）。
 
 ## 特性
 
@@ -9,6 +9,11 @@
 - **五时段连续光影**：由系统真实时间平滑插值驱动 **清晨 / 上午 / 下午 / 黄昏 / 夜晚**（跨午夜无缝衔接）。
 - **原始神秘氛围与沉浸花框**：中景克制留白、动态 LUT 流动山雾与斜光束，搭配强视差环抱前景花框、花瓣背光透光、露珠高光及鼠标拂花/涟漪互动。
 - **Windows 桌面深度适配**：兼容 Win10 与 Win11 24H2 双模式 `WorkerW` 嵌入、电池省电降帧与无钩子 `GetCursorPos` 低频采样。
+- **Linux 桌面与低开销支持**：
+  - **Wayland (Hyprland / Sway / Niri / River / Labwc 等 wlroots 系)**：原生 `zwlr_layer_shell_v1` (`Layer::Background`) 背景壁纸层 + 指针视差/轻风交互；
+  - **X11 (XFCE / i3 / Openbox / KDE X11 等)**：自动设置 `_NET_WM_WINDOW_TYPE_DESKTOP` 无边框桌面窗口；
+  - **GNOME Wayland**：Mutter 不支持 `wlr-layer-shell`，自动优雅回退为窗口预览模式；
+  - **电池检测**：纯 `sysfs` 读取 `/sys/class/power_supply`，自动忽略鼠标/键盘等 `scope=Device` 外设电池。
 - **零 CPU 粒子开销**：飘落花瓣与夜光萤火虫全在 GPU 顶点着色器无状态实例化渲染。
 
 ## 快速运行
@@ -17,7 +22,10 @@
 # 构建 Release
 cargo build --release
 
-# 跟随真实时间预览
+# 默认壁纸模式（Win WorkerW / Linux X11 或 wlroots layer-shell；GNOME 自动回退预览窗口）
+./target/release/livedesk
+
+# 跟随真实时间窗口预览
 ./target/release/livedesk --preview
 
 # 60 秒快进体验完整一天
@@ -26,6 +34,9 @@ cargo build --release
 # 指定渲染档位（auto / igpu / cpu）
 ./target/release/livedesk --preview --tier igpu
 ./target/release/livedesk --preview --tier cpu
+
+# 无头离屏渲染快照自检（无需显示器）
+./target/release/livedesk --snapshot /tmp/flower_dusk.ppm --hour 18.5
 ```
 
 ## 预览快捷键

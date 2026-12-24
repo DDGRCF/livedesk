@@ -442,10 +442,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Filmic Color Grade & Soft Vignette
     // ------------------------------------------------------------------
     let vign_p = uv - vec2<f32>(0.5, 0.48);
-    let vign = 1.0 - smoothstep(0.42, 0.96, length(vign_p * vec2<f32>(1.08, 1.0))) * 0.28;
+    let vign = 1.0 - smoothstep(0.42, 0.96, length(vign_p * vec2<f32>(1.08, 1.0))) * 0.34;
     col *= vign * u.sky_horizon.w;
     col = tone_map_aces(col);
 
-    // Output linear RGB (sRGB swapchain converts automatically when supported)
-    return vec4<f32>(col, 1.0);
+    // Palette values are authored in perceptual sRGB; convert to linear for the sRGB surface
+    // so night stays rich deep indigo, dusk stays dramatic rose-gold, and greens stay velvety.
+    let linear_col = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    return vec4<f32>(linear_col, 1.0);
 }

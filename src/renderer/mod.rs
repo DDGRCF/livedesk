@@ -278,6 +278,45 @@ fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
 
 impl Renderer {
     pub fn new(window: Arc<Window>, pref: AdapterPreference) -> Result<Self, String> {
+        let size = window.inner_size();
+        Self::init_with_surface(
+            size.width.max(1),
+            size.height.max(1),
+            pref,
+            move |instance| instance.create_surface(window.clone()),
+        )
+    }
+
+    /// Initialize directly from raw Wayland/platform handles (used by `wlr-layer-shell`).
+    ///
+    /// # Safety
+    /// The display and window handles must remain valid for the lifetime of the returned `Renderer`.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn new_raw(
+        raw_display_handle: wgpu::rwh::RawDisplayHandle,
+        raw_window_handle: wgpu::rwh::RawWindowHandle,
+        width: u32,
+        height: u32,
+        pref: AdapterPreference,
+    ) -> Result<Self, String> {
+        Self::init_with_surface(width.max(1), height.max(1), pref, move |instance| {
+            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle,
+                raw_window_handle,
+            };
+            instance.create_surface_unsafe(target)
+        })
+    }
+
+    fn init_with_surface<F>(
+        width: u32,
+        height: u32,
+        pref: AdapterPreference,
+        create_surface: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&Instance) -> Result<Surface<'static>, wgpu::CreateSurfaceError>,
+    {
         // Probe primary backend first to keep startup fast and avoid unnecessary GL/EGL init.
         // Only fall back to secondary GL backend if primary yields no usable adapter.
         #[cfg(windows)]
@@ -293,7 +332,7 @@ impl Renderer {
                 backends,
                 ..Default::default()
             });
-            let Ok(surface) = instance.create_surface(window.clone()) else {
+            let Ok(surface) = create_surface(&instance) else {
                 continue;
             };
 
@@ -355,8 +394,7 @@ impl Renderer {
                         backends: Backends::PRIMARY | Backends::GL,
                         ..Default::default()
                     });
-                    let surf = inst
-                        .create_surface(window.clone())
+                    let surf = create_surface(&inst)
                         .map_err(|e| format!("创建渲染表面失败: {e}"))?;
                     (inst, surf)
                 }
@@ -402,12 +440,11 @@ impl Renderer {
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        let size = window.inner_size();
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: width.max(1),
+            height: height.max(1),
             present_mode: wgpu::PresentMode::Fifo, // Low-power vsync, never spins GPU
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -661,5 +698,349 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
         Ok(())
+    }
+
+    /// Headless offscreen render to binary PPM (`P6`) for automated Linux/CI visual checks.
+    /// Zero extra image crate dependencies.
+    pub fn render_snapshot_ppm(
+        path: &str,
+        width: u32,
+        height: u32,
+        pref: AdapterPreference,
+        hour: f32,
+        distant_ember_enabled: bool,
+    ) -> Result<(AdapterInfo, RenderTier, [f32; 3]), String> {
+        #[cfg(windows)]
+        let backends = Backends::DX12 | Backends::VULKAN;
+        #[cfg(not(windows))]
+        let backends = Backends::VULKAN;
+
+        let instance = Instance::new(&InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let mut candidates = instance.enumerate_adapters(backends);
+        candidates.sort_by_key(|a| {
+            let info = a.get_info();
+            (
+                device_type_rank(info.device_type, pref).unwrap_or(250),
+                backend_rank(info.backend),
+            )
+        });
+
+        let adapter = candidates
+            .into_iter()
+            .find(|a| device_type_rank(a.get_info().device_type, pref).is_some())
+            .ok_or_else(|| "无可用离屏渲染适配器".to_string())?;
+        let info = adapter.get_info();
+        let tier = tier_for_device_type(info.device_type);
+
+        let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let (device, queue) = block_on(adapter.request_device(
+            &DeviceDescriptor {
+                label: Some("livedesk-snapshot"),
+                required_features: Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .map_err(|e| format!("离屏设备初始化失败: {e}"))?;
+
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&TextureDescriptor {
+            label: Some("snapshot-target"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let lut_size = 256u32;
+        let noise_tex = device.create_texture(&TextureDescriptor {
+            label: Some("mist-noise-lut"),
+            size: Extent3d {
+                width: lut_size,
+                height: lut_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        {
+            let lut_bytes = generate_tileable_noise_lut(lut_size);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &noise_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &lut_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(lut_size),
+                    rows_per_image: Some(lut_size),
+                },
+                Extent3d {
+                    width: lut_size,
+                    height: lut_size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let noise_samp = device.create_sampler(&SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let light = crate::scene::time_of_day::evaluate(hour);
+        let uniform = SceneUniform::from_state(
+            2.4,
+            0.55,
+            width as f32 / height as f32,
+            [0.0, 0.0],
+            tier.quality_level(),
+            distant_ember_enabled,
+            &light,
+            [[0.0; 4]; 8],
+        );
+        let uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snapshot-uniform"),
+            size: std::mem::size_of::<SceneUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+
+        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snap-bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("snap-bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&noise_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&noise_samp),
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("snap-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("scene-wgsl"),
+            source: ShaderSource::Wgsl(include_str!("shaders/scene.wgsl").into()),
+        });
+        let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("particles-wgsl"),
+            source: ShaderSource::Wgsl(include_str!("shaders/particles.wgsl").into()),
+        });
+        let scene_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("snap-scene"),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let particle_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("snap-particles"),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &particle_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unpadded_bpr = width * 4;
+        let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("snap-readback"),
+            size: (padded_bpr * height) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("snap-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("snap-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_pipeline(&scene_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&particle_pipeline);
+            pass.draw(0..6, 0..tier.particle_count());
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| "回读通道关闭".to_string())?
+            .map_err(|e| format!("映射回读缓冲失败: {e}"))?;
+
+        let data = slice.get_mapped_range();
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        let mut sum = [0f64; 3];
+        for y in 0..height {
+            let row = &data[(y * padded_bpr) as usize..(y * padded_bpr + unpadded_bpr) as usize];
+            for x in 0..width {
+                let i = (x * 4) as usize;
+                rgb.push(row[i]);
+                rgb.push(row[i + 1]);
+                rgb.push(row[i + 2]);
+                sum[0] += row[i] as f64;
+                sum[1] += row[i + 1] as f64;
+                sum[2] += row[i + 2] as f64;
+            }
+        }
+        drop(data);
+        readback.unmap();
+
+        use std::io::Write;
+        let mut file =
+            std::fs::File::create(path).map_err(|e| format!("创建快照文件失败 ({path}): {e}"))?;
+        write!(file, "P6\n{width} {height}\n255\n").map_err(|e| e.to_string())?;
+        file.write_all(&rgb).map_err(|e| e.to_string())?;
+
+        let count = (width * height) as f64;
+        let avg_rgb = [
+            (sum[0] / count) as f32,
+            (sum[1] / count) as f32,
+            (sum[2] / count) as f32,
+        ];
+        Ok((info, tier, avg_rgb))
     }
 }

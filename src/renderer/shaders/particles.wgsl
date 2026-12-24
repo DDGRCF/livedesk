@@ -134,6 +134,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    // Convert perceptual particle tint to linear to match sRGB render target.
+    let lin_col = pow(clamp(in.color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     if in.kind > 0.5 {
         // Soft glowing firefly orb with warm bright core
         let d = length(in.local);
@@ -143,7 +145,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if a <= 0.003 {
             discard;
         }
-        return vec4<f32>(in.color * (0.85 + core * 0.9), a);
+        return vec4<f32>(lin_col * (0.95 + core * 1.4), a);
     }
 
     // Softly sculpted elliptical flower petal
@@ -153,5 +155,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if shape <= 0.005 {
         discard;
     }
-    return vec4<f32>(in.color, shape * in.alpha);
+    return vec4<f32>(lin_col, shape * in.alpha);
 }
