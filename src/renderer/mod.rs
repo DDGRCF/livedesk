@@ -10,6 +10,7 @@ mod assets;
 
 use crate::block_on::block_on;
 use crate::config::AdapterPreference;
+use crate::scene::distant::{DistantActorInstance, DistantWorld, MAX_DISTANT_ACTORS};
 use crate::scene::entities::{EntityInstance, EntityScene, SPRITE_COUNT};
 use crate::scene::time_of_day::LightingParams;
 use bytemuck::{Pod, Zeroable};
@@ -93,6 +94,7 @@ pub struct SceneUniform {
     pub astro_and_particles: [f32; 4],
     pub cursor_and_state: [f32; 4],
     pub shooting_star: [f32; 4],
+    pub sky_event: [f32; 4],
     pub impulses: [[f32; 4]; 8],
 }
 
@@ -108,6 +110,7 @@ impl SceneUniform {
         light: &LightingParams,
         cursor_and_state: [f32; 4],
         shooting_star: [f32; 4],
+        sky_event: [f32; 4],
         impulses: [[f32; 4]; 8],
     ) -> Self {
         Self {
@@ -167,9 +170,16 @@ impl SceneUniform {
             ],
             cursor_and_state,
             shooting_star,
+            sky_event,
             impulses,
         }
     }
+}
+
+struct DistantPass {
+    pipeline: RenderPipeline,
+    instance_buf: Buffer,
+    max_instances: u32,
 }
 
 struct EntityPass {
@@ -185,6 +195,7 @@ pub struct Renderer {
     device: Device,
     queue: Queue,
     scene_pipeline: RenderPipeline,
+    distant_pass: DistantPass,
     entity_pass: Option<EntityPass>,
     particle_pipeline: RenderPipeline,
     uniform_buf: Buffer,
@@ -287,6 +298,73 @@ struct SceneResources {
     bg: BindGroup,
     bg_shader_src: &'static str,
     entity_pass: Option<EntityPass>,
+}
+
+fn distant_actor_layout() -> VertexBufferLayout<'static> {
+    const ATTRS: [VertexAttribute; 2] = [
+        VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: VertexFormat::Float32x4,
+        },
+        VertexAttribute {
+            offset: 16,
+            shader_location: 1,
+            format: VertexFormat::Float32x4,
+        },
+    ];
+    VertexBufferLayout {
+        array_stride: std::mem::size_of::<DistantActorInstance>() as BufferAddress,
+        step_mode: VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
+fn build_distant_pass(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    format: TextureFormat,
+) -> DistantPass {
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("distant-actors-wgsl"),
+        source: ShaderSource::Wgsl(include_str!("shaders/distant_actors.wgsl").into()),
+    });
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("distant-actors-pipeline"),
+        layout: Some(layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[distant_actor_layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(BlendState::ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    let instance_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("distant-actor-instances"),
+        size: (MAX_DISTANT_ACTORS * std::mem::size_of::<DistantActorInstance>()) as u64,
+        usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    DistantPass {
+        pipeline,
+        instance_buf,
+        max_instances: MAX_DISTANT_ACTORS as u32,
+    }
 }
 
 fn entity_instance_layout() -> VertexBufferLayout<'static> {
@@ -1048,12 +1126,15 @@ impl Renderer {
             cache: None,
         });
 
+        let distant_pass = build_distant_pass(&device, &pipeline_layout, format);
+
         Ok(Self {
             surface,
             config,
             device,
             queue,
             scene_pipeline,
+            distant_pass,
             entity_pass: res.entity_pass,
             particle_pipeline,
             uniform_buf,
@@ -1078,10 +1159,23 @@ impl Renderer {
     pub fn render(
         &mut self,
         uniform: &SceneUniform,
+        distant_actors: &[DistantActorInstance],
         instances: &[EntityInstance],
     ) -> Result<(), SurfaceError> {
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniform));
+
+        let draw_distant = {
+            let count = distant_actors.len().min(self.distant_pass.max_instances as usize);
+            if count > 0 {
+                self.queue.write_buffer(
+                    &self.distant_pass.instance_buf,
+                    0,
+                    bytemuck::cast_slice(&distant_actors[..count]),
+                );
+            }
+            count as u32
+        };
 
         let draw_entities = if let Some(ep) = self.entity_pass.as_ref() {
             let count = instances.len().min(ep.max_instances as usize);
@@ -1104,7 +1198,8 @@ impl Renderer {
                 label: Some("livedesk-encoder"),
             });
 
-        // Single main render pass: clean bg -> independent entities (Z-sorted) -> particles.
+        // Single main render pass (true depth occlusion):
+        //   bg_clean -> distant_actors (birds/butterflies/lanterns/mist) -> foreground entities -> particles
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("main-pass"),
@@ -1124,6 +1219,12 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.scene_pipeline);
             pass.draw(0..3, 0..1);
+
+            if draw_distant > 0 {
+                pass.set_pipeline(&self.distant_pass.pipeline);
+                pass.set_vertex_buffer(0, self.distant_pass.instance_buf.slice(..));
+                pass.draw(0..6, 0..draw_distant);
+            }
 
             if let Some(ep) = self.entity_pass.as_ref() {
                 if draw_entities > 0 {
@@ -1262,6 +1363,7 @@ impl Renderer {
             distant_ember_enabled,
             &light,
             [0.5, 0.5, 0.0, 0.0],
+            [0.0; 4],
             [0.0; 4],
             [[0.0; 4]; 8],
         );
@@ -1503,15 +1605,17 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let distant_pass = build_distant_pass(&device, &layout, format);
         let aspect = width as f32 / height as f32;
         let total_frames = (fps as f32 * duration_secs).round().max(1.0) as u32;
         let dt = 1.0 / fps.max(1) as f32;
         let mut wind = crate::scene::wind::WindState::new();
         let mut entities = EntityScene::new();
+        let mut distant = DistantWorld::new();
         let mut rgb = vec![0u8; (width * height * 3) as usize];
         let mut csv = std::fs::File::create(format!("{dir}/cursor.csv"))
             .map_err(|e| format!("创建 cursor.csv 失败: {e}"))?;
-        let mut clicked = [false; 4];
+        let mut clicked = [false; 5];
 
         for f in 0..total_frames {
             let t = f as f32 * dt;
@@ -1520,64 +1624,92 @@ impl Renderer {
             let mut cx = 0.5f32;
             let mut cy = 0.5f32;
 
-            if t >= 1.8 && t < 4.0 {
+            // 9.5s showcase proving BOTH foreground AND distant interactivity:
+            //  0.0..2.0s  Click distant left pine forest -> flock of woodland birds flies behind ivy vines!
+            //  2.0..3.8s  Click daytime clouds -> golden sunbeam shaft pours onto valley + meadow butterflies!
+            //  3.8..5.6s  Sweep & part foreground left roses + open sunlit meadow
+            //  5.6..7.4s  Twilight settles: click distant chateau -> 5 warm windows + rising golden lanterns!
+            //  7.4..9.5s  Night: click crescent moon / night sky -> lunar halo ripple + shooting star!
+            let hour = if t < 4.8 {
+                16.2 + (t / 4.8) * 2.1
+            } else {
+                18.3 + ((t - 4.8) / 4.7).clamp(0.0, 1.0) * 3.2
+            };
+            let light = crate::scene::time_of_day::evaluate(hour);
+
+            if t >= 0.4 && t < 2.0 {
                 show_cursor = 1;
-                let u = (t - 1.8) / 2.2;
-                cx = 0.04 + u * 0.30;
-                cy = 0.80 - (u * std::f32::consts::PI).sin() * 0.16;
-                if !clicked[0] && t >= 2.7 {
+                let u = (t - 0.4) / 1.6;
+                cx = 0.24 + u * 0.14;
+                cy = 0.50 - u * 0.04;
+                if !clicked[0] && t >= 0.7 {
                     clicked[0] = true;
                     click_flag = 1;
                     wind.trigger_ripple(cx, cy);
-                    entities.apply_click(cx, cy, aspect);
+                    distant.on_click(cx, cy, light.night_factor, light.disc_pos);
                 }
                 wind.set_cursor(cx, cy);
-                entities.apply_cursor_brush(cx, cy, aspect);
-            } else if t >= 4.0 && t < 5.8 {
+                distant.on_hover(cx, cy, light.night_factor);
+            } else if t >= 2.0 && t < 3.8 {
                 show_cursor = 1;
-                let u = (t - 4.0) / 1.8;
-                cx = 0.94 - u * 0.24;
-                cy = 0.22 + u * 0.62;
-                if !clicked[1] && t >= 4.9 {
+                let u = (t - 2.0) / 1.8;
+                cx = 0.38 + u * 0.12;
+                cy = if t < 2.9 { 0.18 } else { 0.74 };
+                if !clicked[1] && t >= 2.2 {
                     clicked[1] = true;
                     click_flag = 1;
-                    wind.trigger_ripple(cx, cy);
-                    entities.apply_click(cx, cy, aspect);
+                    wind.trigger_ripple(0.42, 0.18);
+                    distant.on_click(0.42, 0.18, light.night_factor, light.disc_pos);
                 }
-                wind.set_cursor(cx, cy);
-                entities.apply_cursor_brush(cx, cy, aspect);
-            } else if t >= 5.8 && t < 7.2 {
-                show_cursor = 1;
-                let u = (t - 5.8) / 1.4;
-                cx = 0.70 - u * 0.065;
-                cy = 0.84 - u * 0.365;
-                if !clicked[2] && t >= 6.4 {
+                if !clicked[2] && t >= 3.0 {
                     clicked[2] = true;
                     click_flag = 1;
-                    wind.trigger_ripple(0.635, 0.475);
-                    entities.apply_click(0.635, 0.475, aspect);
+                    wind.trigger_ripple(0.48, 0.74);
+                    distant.on_click(0.48, 0.74, light.night_factor, light.disc_pos);
                 }
                 wind.set_cursor(cx, cy);
-            } else if t >= 7.2 {
+            } else if t >= 3.8 && t < 5.6 {
                 show_cursor = 1;
-                let u = (t - 7.2) / 1.8;
-                cx = 0.63 - u * 0.31;
-                cy = 0.47 - u * 0.31;
-                if !clicked[3] && t >= 7.55 {
+                let u = (t - 3.8) / 1.8;
+                cx = 0.06 + u * 0.26;
+                cy = 0.80 - (u * std::f32::consts::PI).sin() * 0.15;
+                wind.set_cursor(cx, cy);
+                entities.apply_cursor_brush(cx, cy, aspect);
+            } else if t >= 5.6 && t < 7.4 {
+                show_cursor = 1;
+                let u = (t - 5.6) / 1.8;
+                cx = 0.635;
+                cy = 0.475;
+                if !clicked[3] && t >= 6.0 {
                     clicked[3] = true;
                     click_flag = 1;
                     wind.trigger_ripple(cx, cy);
                     entities.apply_click(cx, cy, aspect);
+                    distant.on_click(cx, cy, light.night_factor, light.disc_pos);
+                }
+                let _ = u;
+                wind.set_cursor(cx, cy);
+            } else if t >= 7.4 {
+                show_cursor = 1;
+                let u = (t - 7.4) / 2.1;
+                cx = 0.56 - u * 0.22;
+                cy = 0.22 - u * 0.05;
+                if !clicked[4] && t >= 7.7 {
+                    clicked[4] = true;
+                    click_flag = 1;
+                    wind.trigger_ripple(light.disc_pos[0], light.disc_pos[1]);
+                    distant.on_click(light.disc_pos[0], light.disc_pos[1], light.night_factor, light.disc_pos);
+                    entities.apply_click(0.32, 0.15, aspect);
                 }
                 wind.set_cursor(cx, cy);
             }
 
-            let wind_val = wind.update(dt, 1.45);
+            let wind_val = wind.update(dt, 1.35);
             entities.update(dt, t, wind_val, [cx, cy]);
-            let hour = 18.35 + ((t - 5.2).max(0.0) / 3.8).clamp(0.0, 1.0) * 2.15;
-            let light = crate::scene::time_of_day::evaluate(hour);
+            distant.update(dt, wind_val, light.night_factor);
             let par = wind.parallax_offset(0.18);
             let instances = entities.build_instances(aspect, par);
+            let dist_insts = distant.build_instances(par);
 
             let uniform = SceneUniform::from_state(
                 t,
@@ -1594,9 +1726,13 @@ impl Renderer {
                     entities.shooting_star_t,
                     if entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
                 ],
+                distant.sky_event,
                 wind.packed_impulses(),
             );
             queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+            if !dist_insts.is_empty() {
+                queue.write_buffer(&distant_pass.instance_buf, 0, bytemuck::cast_slice(&dist_insts));
+            }
             if let Some(ep) = res.entity_pass.as_ref() {
                 queue.write_buffer(&ep.instance_buf, 0, bytemuck::cast_slice(&instances));
             }
@@ -1622,6 +1758,11 @@ impl Renderer {
                 pass.set_bind_group(0, &res.bg, &[]);
                 pass.set_pipeline(&scene_pipeline);
                 pass.draw(0..3, 0..1);
+                if !dist_insts.is_empty() {
+                    pass.set_pipeline(&distant_pass.pipeline);
+                    pass.set_vertex_buffer(0, distant_pass.instance_buf.slice(..));
+                    pass.draw(0..6, 0..dist_insts.len() as u32);
+                }
                 if let Some(ep) = res.entity_pass.as_ref() {
                     pass.set_pipeline(&ep.pipeline);
                     pass.set_bind_group(0, &ep.bind_group, &[]);

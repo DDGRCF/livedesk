@@ -15,6 +15,7 @@ struct SceneUniform {
     astro_and_particles: vec4<f32>,
     cursor_and_state: vec4<f32>,    // xy=cursor, z=castle_glow, w=pointer_energy
     shooting_star: vec4<f32>,       // xy=origin, z=progress, w=active
+    sky_event: vec4<f32>,           // xy=origin, z=strength(0..1), w=is_lunar_ripple(0/1)
     impulses: array<vec4<f32>, 8>,
 };
 
@@ -239,6 +240,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             * exp(-abs(uv.x - disc_pos.x) * 1.25)
             * (1.0 - smoothstep(0.20, 0.86, uv.y));
         col += sun_l * rays * ray_str * mix(0.28, 0.04, night);
+    }
+
+    // Interactive daytime cloud-parting sunbeam breakthrough OR night lunar halo ripple!
+    if u.sky_event.z > 0.01 {
+        let se_pos = u.sky_event.xy;
+        let se_str = u.sky_event.z;
+        var se_d = uv - se_pos;
+        se_d.x *= aspect;
+        if u.sky_event.w > 0.5 {
+            // Silvery expanding lunar halo ripple across night clouds
+            let dist = length(se_d);
+            let ring_r = (1.0 - se_str) * 0.45 + 0.04;
+            let ring = exp(-pow((dist - ring_r) / 0.028, 2.0)) * se_str;
+            let glow = exp(-dist * 5.2) * se_str * 0.45;
+            col += srgb_to_lin(vec3<f32>(0.84, 0.91, 1.0)) * (ring * 0.65 + glow) * (0.35 + 0.65 * m.r);
+        } else {
+            // Daytime cloud parting: warm golden breakthrough shaft pouring down into the valley!
+            let cloud_glow = exp(-length(se_d) * 3.4) * se_str * 0.72;
+            let beam_proj = (uv.x - se_pos.x) * 0.86 - (uv.y - se_pos.y) * 0.35;
+            let shaft = exp(-pow(beam_proj / (0.09 + max(uv.y - se_pos.y, 0.0) * 0.28), 2.0))
+                * smoothstep(se_pos.y - 0.04, se_pos.y + 0.14, uv.y)
+                * (1.0 - smoothstep(0.60, 0.96, uv.y));
+            let rays = 0.62 + 0.38 * sin(beam_proj * 36.0 + t * 0.4);
+            col += sun_l * (cloud_glow + shaft * rays * se_str * 0.44);
+        }
     }
 
     // Distant baroque chateau candlelight windows (positioned accurately at ~0.635, 0.475)

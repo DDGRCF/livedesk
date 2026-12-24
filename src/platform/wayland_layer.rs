@@ -8,7 +8,7 @@
 use crate::config::Config;
 use crate::platform::linux;
 use crate::renderer::{Renderer, SceneUniform};
-use crate::scene::{entities::EntityScene, time_of_day, wind::WindState};
+use crate::scene::{distant::DistantWorld, entities::EntityScene, time_of_day, wind::WindState};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -301,6 +301,9 @@ pub fn run_wallpaper(
 
     let mut wind = WindState::new();
     let mut entities = EntityScene::new();
+    let mut distant = DistantWorld::new();
+    let mut last_night_factor = 0.0f32;
+    let mut last_disc_pos = [0.5f32, 0.2];
     let mut sim_time = 0.0f32;
     let mut demo_hour = hour_override.or(cfg.fixed_hour);
     let mut last_frame = Instant::now();
@@ -323,6 +326,7 @@ pub fn run_wallpaper(
             let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
             wind.set_cursor(nx, ny);
             entities.apply_cursor_brush(nx, ny, renderer.aspect());
+            distant.on_hover(nx, ny, last_night_factor);
         }
         if state.clicked {
             state.clicked = false;
@@ -330,6 +334,7 @@ pub fn run_wallpaper(
             let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
             wind.trigger_ripple(nx, ny);
             entities.apply_click(nx, ny, renderer.aspect());
+            distant.on_click(nx, ny, last_night_factor, last_disc_pos);
         }
 
         let now = Instant::now();
@@ -345,7 +350,6 @@ pub fn run_wallpaper(
         let wind_val = wind.update(dt, cfg.wind_strength);
         let nx = (state.cursor_px.0 as f32 / state.width.max(1) as f32).clamp(0.0, 1.0);
         let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
-        entities.update(dt, sim_time, wind_val, [nx, ny]);
         let hour = if let Some(h) = demo_hour.as_mut() {
             if time_speed > 1.5 {
                 *h = (*h + dt * time_speed / 3600.0).rem_euclid(24.0);
@@ -355,8 +359,13 @@ pub fn run_wallpaper(
             time_of_day::current_local_hour()
         };
         let light = time_of_day::evaluate(hour);
+        last_night_factor = light.night_factor;
+        last_disc_pos = light.disc_pos;
+        entities.update(dt, sim_time, wind_val, [nx, ny]);
+        distant.update(dt, wind_val, light.night_factor);
         let par = wind.parallax_offset(cfg.parallax_strength * 0.22);
         let instances = entities.build_instances(renderer.aspect(), par);
+        let dist_insts = distant.build_instances(par);
 
         let uniform = SceneUniform::from_state(
             sim_time,
@@ -373,10 +382,11 @@ pub fn run_wallpaper(
                 entities.shooting_star_t,
                 if entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
             ],
+            distant.sky_event,
             wind.packed_impulses(),
         );
 
-        match renderer.render(&uniform, &instances) {
+        match renderer.render(&uniform, &dist_insts, &instances) {
             Ok(()) => {}
             Err(SurfaceError::Lost | SurfaceError::Outdated) => {
                 renderer.resize(state.width, state.height);
@@ -391,7 +401,7 @@ pub fn run_wallpaper(
             }
         }
 
-        let idle = wind.is_idle() && !entities.is_moving();
+        let idle = wind.is_idle() && !entities.is_moving() && !distant.is_active();
         let mut fps = if idle {
             cfg.idle_fps.unwrap_or_else(|| renderer.tier.idle_fps())
         } else {

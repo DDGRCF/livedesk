@@ -19,6 +19,7 @@ struct SceneUniform {
     astro_and_particles: vec4<f32>, // x=moon, y=star, z=firefly, w=petal
     cursor_and_state: vec4<f32>,
     shooting_star: vec4<f32>,
+    sky_event: vec4<f32>,
     impulses: array<vec4<f32>, 8>,  // xy=uv, z=strength, w=radius
 };
 
