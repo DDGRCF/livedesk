@@ -170,29 +170,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dappled = smoothstep(0.46, 0.82, dap_n) * (1.0 - m.r) * (1.0 - night);
     col += raw * sun_l * dappled * 0.28;
 
-    // Sky atmosphere transformation
+    // ------------------------------------------------------------------
+    // Living Sky Atmosphere + 2-Layer Sculpted Moving Clouds (reuses 256x256 LUT!)
+    // Clouds visibly drift across the sky, softly veil the moon, and swirl around the cursor!
+    // ------------------------------------------------------------------
     let sky_grad = mix(sky_top_l, sky_hor_l, pow(smoothstep(0.0, 0.54, uv.y), 1.15));
     let sky_blend = m.r * clamp(0.42 + night * 0.46 + golden_factor * 0.40, 0.0, 0.88);
     col = mix(col, sky_grad * (0.38 + 1.05 * lum), sky_blend);
 
-    // Subtle veiled crescent moon & twinkling stars inside open sky (BEHIND hanging ivy vines!)
+    // Subtle veiled crescent moon & twinkling stars inside open sky (BEHIND moving clouds & vines!)
     var d_disc = uv - disc_pos;
     d_disc.x *= aspect;
     let disc_dist = length(d_disc);
     let glow_mask = smoothstep(0.72, 0.12, uv.y) * (0.22 + 0.78 * m.r);
     col += sun_l * exp(-disc_dist * 2.4) * u.sky_top.w * glow_mask * mix(0.50, 0.14, night);
 
-    if u.astro_and_particles.x > 0.02 && m.r > 0.18 {
+    if u.astro_and_particles.x > 0.02 && m.r > 0.16 {
         let moon_r = 0.032;
         let moon = 1.0 - smoothstep(moon_r * 0.78, moon_r * 1.08, disc_dist);
         let cut = length(d_disc - vec2<f32>(moon_r * 0.38, -moon_r * 0.12));
         let crescent = moon * smoothstep(moon_r * 0.68, moon_r * 0.96, cut);
-        let cloud_veil = 0.55 + 0.45 * lut_noise(vec2<f32>(uv.x * 2.4 + t * 0.006, uv.y * 3.0));
-        let halo = exp(-disc_dist * 10.5) * 0.22 + exp(-disc_dist * 3.5) * 0.06;
-        col += srgb_to_lin(vec3<f32>(0.88, 0.93, 1.0)) * (crescent * 0.72 + halo) * cloud_veil * u.astro_and_particles.x * m.r;
+        let halo = exp(-disc_dist * 10.5) * 0.24 + exp(-disc_dist * 3.5) * 0.07;
+        col += srgb_to_lin(vec3<f32>(0.88, 0.93, 1.0)) * (crescent * 0.82 + halo) * u.astro_and_particles.x * m.r;
     }
 
-    if u.astro_and_particles.y > 0.02 && m.r > 0.32 && uv.y < 0.52 {
+    if u.astro_and_particles.y > 0.02 && m.r > 0.30 && uv.y < 0.52 {
         let star_grid = floor(uv * vec2<f32>(148.0 * aspect, 98.0));
         let sr = hash21(star_grid);
         if sr > 0.985 {
@@ -204,6 +206,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let s = exp(-dot(cell, cell) * 90.0) * twinkle * cur_boost;
             col += vec3<f32>(0.84, 0.91, 1.0) * s * m.r * (1.0 - smoothstep(0.24, 0.48, uv.y)) * u.astro_and_particles.y * 0.90;
         }
+    }
+
+    // Drifting multi-layer volumetric sky clouds (drifts right -> left or left -> right with wind!)
+    if m.r > 0.06 && uv.y < 0.52 {
+        let wind_flow = 0.75 + wind * 0.75;
+        let sky_band = m.r * (1.0 - smoothstep(0.32, 0.50, uv.y));
+        let cur_sky_d = length(vec2<f32>((uv.x - cur.x) * aspect, uv.y - cur.y));
+        let sky_part = 1.0 - smoothstep(0.24, 0.04, cur_sky_d) * pointer_energy * 0.62;
+
+        // Layer A: High wispy cirrus drifting smoothly
+        let c_uv_hi = vec2<f32>(uv.x * 1.15 - t * 0.024 * wind_flow + px.x * 0.02, uv.y * 2.4 + 0.12)
+            - brush * 2.6;
+        let c_hi = smoothstep(0.42, 0.80, lut_fbm(c_uv_hi));
+
+        // Layer B: Lower sculpted billowing cloud deck with directional sunlit top & cool base shadow!
+        let c_uv_lo = vec2<f32>(uv.x * 1.55 - t * 0.046 * wind_flow + px.x * 0.035, uv.y * 2.8 + 0.48 + sin(uv.x * 3.0 - t * 0.15) * 0.03)
+            - brush * 3.8;
+        let c_lo_raw = lut_fbm(c_uv_lo);
+        let c_lo = smoothstep(0.44, 0.78, c_lo_raw);
+        let c_lo_lit_sample = lut_fbm(c_uv_lo - vec2<f32>(u.light_and_disc.x * 0.035, -0.04));
+        let cloud_relief = clamp((c_lo_raw - c_lo_lit_sample) * 3.2 + 0.52, 0.0, 1.0);
+
+        let cloud_dark = mix(shd_l * 1.45 + sky_top_l * 0.45, sky_top_l * 0.85, night);
+        let cloud_bright = mix(
+            mix(sky_hor_l * 1.15, sun_l * 1.45, 0.42 + golden_factor * 0.35),
+            sky_hor_l * 1.10 + vec3<f32>(0.06, 0.09, 0.16),
+            night,
+        );
+        let cloud_col = mix(cloud_dark, cloud_bright, cloud_relief);
+
+        let hi_alpha = clamp(c_hi * sky_band * sky_part * 0.32, 0.0, 0.36);
+        let lo_alpha = clamp(c_lo * sky_band * sky_part * 0.52, 0.0, 0.54);
+        col = mix(col, mix(cloud_bright, mist_l, 0.35), hi_alpha);
+        col = mix(col, cloud_col, lo_alpha);
     }
 
     // Graceful shooting star on night sky click (occluded naturally behind vines!)
@@ -223,14 +259,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Silky drifting valley mist parted gracefully by cursor movement
-    let mist_uv_a = vec2<f32>(uv.x * 1.25 + t * 0.016 * (0.6 + wind * 0.45) + px.x * 0.04, uv.y * 1.7 + 0.15) - brush * 2.4;
-    let mist_uv_b = vec2<f32>(uv.x * 1.90 - t * 0.012 * (0.6 + wind * 0.45) + px.x * 0.07, uv.y * 2.1 + 0.55) - brush * 1.5;
-    let mist_n = lut_fbm(mist_uv_a) * 0.65 + lut_noise(mist_uv_b) * 0.35;
+    // ------------------------------------------------------------------
+    // 3-Layer Flowing Mountain Fog & Gorge Mist Rivers (unmistakably alive!)
+    // Flows steadily around the distant chateau, across the dark pines, and parts under cursor!
+    // ------------------------------------------------------------------
+    let fog_speed = 0.78 + wind * 0.85;
     let cur_mist_d = length(vec2<f32>((uv.x - cur.x) * aspect, uv.y - cur.y));
-    let mist_part = 1.0 - smoothstep(0.22, 0.04, cur_mist_d) * pointer_energy * 0.72;
-    let valley_band = exp(-pow((uv.y - 0.50) / 0.13, 2.0));
-    col = mix(col, mist_l, clamp(mist_n * valley_band * mist_part * u.mist_color.w * 0.30, 0.0, 0.32));
+    let mist_part = 1.0 - smoothstep(0.24, 0.04, cur_mist_d) * pointer_energy * 0.78;
+
+    // River 1: Upper ridge mist drifting around the chateau & far mountains
+    let fog1_uv = vec2<f32>(uv.x * 1.35 - t * 0.036 * fog_speed + px.x * 0.025, uv.y * 2.2 + 0.18 + sin(uv.x * 4.0 + t * 0.3) * 0.025) - brush * 2.8;
+    let fog1_n = smoothstep(0.32, 0.78, lut_fbm(fog1_uv));
+    let fog1_band = exp(-pow((uv.y - 0.44) / 0.095, 2.0));
+
+    // River 2: Deep valley billowing fog river flowing faster across the shadowed pines
+    let fog2_uv = vec2<f32>(uv.x * 1.85 - t * 0.062 * fog_speed + px.x * 0.05, uv.y * 2.4 + 0.56 - sin(uv.x * 5.2 - t * 0.42) * 0.035) - brush * 3.8;
+    let fog2_n = smoothstep(0.30, 0.76, lut_fbm(fog2_uv) * 0.72 + lut_noise(fog2_uv * 2.1 + vec2<f32>(t * 0.03, 0.2)) * 0.28);
+    let fog2_band = exp(-pow((uv.y - 0.55) / 0.105, 2.0));
+
+    // River 3: Soft translucent ground mist wisps skimming over the open green hillside
+    let fog3_uv = vec2<f32>(uv.x * 2.20 - t * 0.082 * fog_speed + px.x * 0.08, uv.y * 2.6 + 0.84) - brush * 4.5;
+    let fog3_n = smoothstep(0.44, 0.84, lut_noise(fog3_uv));
+    let fog3_band = exp(-pow((uv.y - 0.67) / 0.095, 2.0));
+
+    let fog_a1 = clamp(fog1_n * fog1_band * mist_part * u.mist_color.w * 0.52, 0.0, 0.48);
+    let fog_a2 = clamp(fog2_n * fog2_band * mist_part * u.mist_color.w * 0.62, 0.0, 0.56);
+    let fog_a3 = clamp(fog3_n * fog3_band * mist_part * u.mist_color.w * 0.34, 0.0, 0.30);
+
+    let mist_lit = mix(mist_l, mix(mist_l, sun_l, 0.30), (1.0 - night) * (0.4 + 0.6 * golden_factor));
+    col = mix(col, mist_lit * 0.95, fog_a1);
+    col = mix(col, mist_lit, fog_a2);
+    col = mix(col, mist_lit * 1.05, fog_a3);
 
     // Slanting golden/rose god rays during dawn & dusk
     let ray_str = u.sun_color.w;
