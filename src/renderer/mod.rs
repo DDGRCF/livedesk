@@ -176,8 +176,18 @@ impl SceneUniform {
     }
 }
 
+const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
 struct AtmoPass {
     pipeline: RenderPipeline,
+    bind_group: BindGroup,
+}
+
+struct CompositePass {
+    pipeline: RenderPipeline,
+    bgl: BindGroupLayout,
+    sampler: wgpu::Sampler,
+    hdr_view: wgpu::TextureView,
     bind_group: BindGroup,
 }
 
@@ -204,6 +214,7 @@ pub struct Renderer {
     distant_pass: DistantPass,
     entity_pass: Option<EntityPass>,
     particle_pipeline: RenderPipeline,
+    composite_pass: CompositePass,
     uniform_buf: Buffer,
     bind_group: BindGroup,
     pub tier: RenderTier,
@@ -305,6 +316,143 @@ struct SceneResources {
     bg_shader_src: &'static str,
     atmo_pass: Option<AtmoPass>,
     entity_pass: Option<EntityPass>,
+}
+
+fn create_hdr_target_and_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+) -> (wgpu::TextureView, BindGroup) {
+    let hdr_tex = device.create_texture(&TextureDescriptor {
+        label: Some("linear-hdr-buffer"),
+        size: Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("composite-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(&hdr_view),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (hdr_view, bind_group)
+}
+
+fn build_composite_pass(
+    device: &Device,
+    uniform_buf: &Buffer,
+    output_format: TextureFormat,
+    width: u32,
+    height: u32,
+) -> CompositePass {
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("composite-bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let sampler = device.create_sampler(&SamplerDescriptor {
+        label: Some("hdr-composite-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: FilterMode::Nearest,
+        ..Default::default()
+    });
+    let (hdr_view, bind_group) =
+        create_hdr_target_and_bg(device, &bgl, uniform_buf, &sampler, width, height);
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("composite-layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("composite-wgsl"),
+        source: ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
+    });
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("composite-pipeline"),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: output_format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    CompositePass {
+        pipeline,
+        bgl,
+        sampler,
+        hdr_view,
+        bind_group,
+    }
 }
 
 fn distant_actor_layout() -> VertexBufferLayout<'static> {
@@ -1198,7 +1346,7 @@ impl Renderer {
         });
 
         let loaded_scene = assets::load_scene_for_tier(tier);
-        let res = build_scene_resources(&device, &queue, format, &uniform_buf, loaded_scene, 64);
+        let res = build_scene_resources(&device, &queue, HDR_FORMAT, &uniform_buf, loaded_scene, 64);
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("livedesk-layout"),
@@ -1227,7 +1375,7 @@ impl Renderer {
                 module: &scene_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1252,7 +1400,7 @@ impl Renderer {
                 module: &particle_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: Some(BlendState::ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1265,7 +1413,9 @@ impl Renderer {
             cache: None,
         });
 
-        let distant_pass = build_distant_pass(&device, &pipeline_layout, format);
+        let distant_pass = build_distant_pass(&device, &pipeline_layout, HDR_FORMAT);
+        let composite_pass =
+            build_composite_pass(&device, &uniform_buf, format, config.width, config.height);
 
         Ok(Self {
             surface,
@@ -1277,6 +1427,7 @@ impl Renderer {
             distant_pass,
             entity_pass: res.entity_pass,
             particle_pipeline,
+            composite_pass,
             uniform_buf,
             bind_group: res.bg,
             tier,
@@ -1289,6 +1440,16 @@ impl Renderer {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
+            let (hdr_view, bg) = create_hdr_target_and_bg(
+                &self.device,
+                &self.composite_pass.bgl,
+                &self.uniform_buf,
+                &self.composite_pass.sampler,
+                width,
+                height,
+            );
+            self.composite_pass.hdr_view = hdr_view;
+            self.composite_pass.bind_group = bg;
         }
     }
 
@@ -1338,13 +1499,12 @@ impl Renderer {
                 label: Some("livedesk-encoder"),
             });
 
-        // Single main render pass (true depth occlusion):
-        //   bg_clean -> distant_actors (birds/butterflies/lanterns/mist) -> foreground entities -> particles
+        // Pass 1: Composite ALL layers in pure LINEAR HDR space (zero double-ACES!)
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("main-pass"),
+                label: Some("linear-hdr-pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.composite_pass.hdr_view,
                     resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(Color::BLACK),
@@ -1363,7 +1523,7 @@ impl Renderer {
             if let Some(ap) = self.atmo_pass.as_ref() {
                 pass.set_pipeline(&ap.pipeline);
                 pass.set_bind_group(0, &ap.bind_group, &[]);
-                pass.draw(0..6, 0..10);
+                pass.draw(0..6, 0..6);
             }
 
             if draw_distant > 0 {
@@ -1385,6 +1545,27 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.particle_pipeline);
             pass.draw(0..6, 0..self.tier.particle_count());
+        }
+
+        // Pass 2: Unified optical halation + single vignette + single ACES Filmic -> sRGB output!
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("composite-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.composite_pass.pipeline);
+            pass.set_bind_group(0, &self.composite_pass.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1428,11 +1609,12 @@ impl Renderer {
         let res = build_scene_resources(
             &device,
             &queue,
-            format,
+            HDR_FORMAT,
             &uniform_buf,
             assets::load_scene_for_tier(tier),
             64,
         );
+        let composite_pass = build_composite_pass(&device, &uniform_buf, format, width, height);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("snap-layout"),
             bind_group_layouts: &[&res.bgl],
@@ -1459,7 +1641,7 @@ impl Renderer {
                 module: &scene_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1484,7 +1666,7 @@ impl Renderer {
                 module: &particle_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: Some(BlendState::ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1534,9 +1716,9 @@ impl Renderer {
         });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("snap-pass"),
+                label: Some("snap-hdr-pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &target_view,
+                    view: &composite_pass.hdr_view,
                     resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(Color::BLACK),
@@ -1553,7 +1735,7 @@ impl Renderer {
             if let Some(ap) = res.atmo_pass.as_ref() {
                 pass.set_pipeline(&ap.pipeline);
                 pass.set_bind_group(0, &ap.bind_group, &[]);
-                pass.draw(0..6, 0..10);
+                pass.draw(0..6, 0..6);
             }
             if let Some(ep) = res.entity_pass.as_ref() {
                 pass.set_pipeline(&ep.pipeline);
@@ -1564,6 +1746,25 @@ impl Renderer {
             pass.set_bind_group(0, &res.bg, &[]);
             pass.set_pipeline(&particle_pipeline);
             pass.draw(0..6, 0..tier.particle_count());
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("snap-composite-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&composite_pass.pipeline);
+            pass.set_bind_group(0, &composite_pass.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -1678,11 +1879,12 @@ impl Renderer {
         let res = build_scene_resources(
             &device,
             &queue,
-            format,
+            HDR_FORMAT,
             &uniform_buf,
             assets::load_scene_for_tier(tier),
             64,
         );
+        let composite_pass = build_composite_pass(&device, &uniform_buf, format, width, height);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("demo-layout"),
             bind_group_layouts: &[&res.bgl],
@@ -1709,7 +1911,7 @@ impl Renderer {
                 module: &scene_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1734,7 +1936,7 @@ impl Renderer {
                 module: &particle_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: Some(BlendState::ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -1757,7 +1959,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let distant_pass = build_distant_pass(&device, &layout, format);
+        let distant_pass = build_distant_pass(&device, &layout, HDR_FORMAT);
         let aspect = width as f32 / height as f32;
         let total_frames = (fps as f32 * duration_secs).round().max(1.0) as u32;
         let dt = 1.0 / fps.max(1) as f32;
@@ -1894,9 +2096,9 @@ impl Renderer {
             });
             {
                 let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("demo-pass"),
+                    label: Some("demo-hdr-pass"),
                     color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &target_view,
+                        view: &composite_pass.hdr_view,
                         resolve_target: None,
                         ops: Operations {
                             load: LoadOp::Clear(Color::BLACK),
@@ -1913,7 +2115,7 @@ impl Renderer {
                 if let Some(ap) = res.atmo_pass.as_ref() {
                     pass.set_pipeline(&ap.pipeline);
                     pass.set_bind_group(0, &ap.bind_group, &[]);
-                    pass.draw(0..6, 0..10);
+                    pass.draw(0..6, 0..6);
                 }
                 if !dist_insts.is_empty() {
                     pass.set_bind_group(0, &res.bg, &[]);
@@ -1930,6 +2132,25 @@ impl Renderer {
                 pass.set_bind_group(0, &res.bg, &[]);
                 pass.set_pipeline(&particle_pipeline);
                 pass.draw(0..6, 0..tier.particle_count());
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("demo-composite-pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Color::BLACK),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&composite_pass.pipeline);
+                pass.set_bind_group(0, &composite_pass.bind_group, &[]);
+                pass.draw(0..3, 0..1);
             }
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {

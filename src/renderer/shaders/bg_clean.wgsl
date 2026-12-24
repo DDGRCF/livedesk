@@ -1,6 +1,10 @@
-// 《风起的花坡》Unobstructed Clean Background Layer Shader (v2 Entity Architecture)
-// Renders ONLY the open sky, misty gorge, windswept meadow & locked baroque chateau (~0.642, 0.365)
-// behind our 22 independent foreground botanical entities so parting ANY rose reveals real meadow!
+// 《风起的花坡》Linear HDR Background Shader with Dual-Phase Flow Advection
+// Outputs pure LINEAR HDR radiance (NO tone mapping, NO vignette — handled ONCE in composite.wgsl!)
+//
+// Real Cinema Cloud & Mist Motion (ZERO double-cloud ghosting, ZERO horizontal tape bars!):
+//   Uses dual-phase UV flow advection directly on the real painted sky clouds & valley mist
+//   in `bg_clean.jpg`, strictly masked so dark pine trees and the distant baroque chateau stay
+//   razor-sharp and 100% locked while the actual painted clouds & gorge fog glide continuously!
 
 struct SceneUniform {
     time_and_wind: vec4<f32>,
@@ -58,14 +62,6 @@ fn lut_noise(p: vec2<f32>) -> f32 {
     return textureSampleLevel(noise_tex, noise_samp, p, 0.0).r;
 }
 
-fn lut_fbm(p: vec2<f32>) -> f32 {
-    var n = lut_noise(p) * 0.58 + lut_noise(p * 2.07 + vec2<f32>(0.37, 0.71)) * 0.28;
-    if u.parallax_and_cfg.z >= 1.5 {
-        n += lut_noise(p * 4.19 - vec2<f32>(0.19, 0.43)) * 0.14;
-    }
-    return n;
-}
-
 fn cover_uv(uv: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(scene_tex));
     let tex_aspect = dims.x / max(dims.y, 1.0);
@@ -99,8 +95,18 @@ fn impulse_displace(uv: vec2<f32>, weight: f32) -> vec2<f32> {
     return d;
 }
 
-fn tone_map_aces(x: vec3<f32>) -> vec3<f32> {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+// Dual-phase endless UV flow advection (moves real painted clouds & real valley fog smoothly
+// without ever resetting abruptly or creating double-layer ghosting!).
+fn sample_flow_advected(base_uv: vec2<f32>, flow_dir: vec2<f32>, speed: f32, t: f32) -> vec3<f32> {
+    let cycle = t * speed;
+    let p0 = fract(cycle);
+    let p1 = fract(cycle + 0.5);
+    let w = abs(2.0 * p0 - 1.0);
+    let uv0 = clamp(base_uv - flow_dir * (p0 - 0.5), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv1 = clamp(base_uv - flow_dir * (p1 - 0.5), vec2<f32>(0.002), vec2<f32>(0.998));
+    let c0 = textureSampleLevel(scene_tex, noise_samp, uv0, 0.0).rgb;
+    let c1 = textureSampleLevel(scene_tex, noise_samp, uv1, 0.0).rgb;
+    return mix(c0, c1, w);
 }
 
 @fragment
@@ -120,30 +126,62 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sky_hor_l = srgb_to_lin(u.sky_horizon.rgb);
     let sun_l = srgb_to_lin(u.sun_color.rgb);
     let shd_l = srgb_to_lin(u.shadow_tint.rgb);
-    let mist_l = srgb_to_lin(u.mist_color.rgb);
 
     let base_uv = cover_uv(uv);
     let m0 = textureSampleLevel(mask_tex, noise_samp, clamp(base_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
     let meadow_sway = m0.g;
 
-    // Gentle distant parallax + meadow grass wind wave (chateau locked rigidly!)
-    let cdx_l = (uv.x - 0.635) / 0.09;
-    let cdy_l = (uv.y - 0.475) / 0.08;
-    let castle_solid = smoothstep(0.42, 1.12, length(vec2<f32>(cdx_l, cdy_l)));
+    // Distant baroque chateau lock (~0.635, 0.475)
+    let cdx_l = (uv.x - 0.635) / 0.085;
+    let cdy_l = (uv.y - 0.475) / 0.075;
+    let castle_solid = smoothstep(0.45, 1.15, length(vec2<f32>(cdx_l, cdy_l)));
 
     let bg_par = px * mix(0.008, 0.036, m0.a);
     let meadow_wave = vec2<f32>(
-        sin(uv.x * 8.5 - t * (1.35 + wind * 0.85) + uv.y * 4.2) * 0.0042,
+        sin(uv.x * 8.5 - t * (1.35 + wind * 0.85) + uv.y * 4.2) * 0.0040,
         cos(uv.y * 6.0 + t * 0.9) * 0.0012,
     ) * (0.4 + wind * 0.7) * meadow_sway * castle_solid;
-    let brush = impulse_displace(uv, mix(0.18, 0.65, meadow_sway) * castle_solid);
+    let brush = impulse_displace(uv, mix(0.18, 0.62, meadow_sway) * castle_solid);
 
     let sample_uv = clamp(base_uv + bg_par + meadow_wave + brush, vec2<f32>(0.002), vec2<f32>(0.998));
     let m = textureSampleLevel(mask_tex, noise_samp, sample_uv, 0.0);
-    let raw = textureSampleLevel(scene_tex, noise_samp, sample_uv, 0.0).rgb;
+    let raw_static = textureSampleLevel(scene_tex, noise_samp, sample_uv, 0.0).rgb;
+    let static_lum = dot(raw_static, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let static_max = max(raw_static.r, max(raw_static.g, raw_static.b));
+    let static_min = min(raw_static.r, min(raw_static.g, raw_static.b));
+    let static_sat = select(0.0, (static_max - static_min) / static_max, static_max > 0.001);
+
+    // ------------------------------------------------------------------
+    // Seamless Flow Advection on the REAL painted sky clouds & valley mist!
+    //   - Sky clouds: `m.r` (strictly above mountain ridge!)
+    //   - Gorge mist: ONLY bright low-saturation mist nestled inside the valley (`y: 0.34..0.66`),
+    //     NEVER touching dark pine silhouettes or the solid baroque chateau!
+    // ------------------------------------------------------------------
+    let sky_flow_mask = smoothstep(0.28, 0.75, m.r) * (1.0 - smoothstep(0.26, 0.37, uv.y));
+    let valley_band = smoothstep(0.32, 0.42, uv.y) * (1.0 - smoothstep(0.58, 0.70, uv.y));
+    let painted_mist_mask = valley_band
+        * smoothstep(0.14, 0.38, static_lum)
+        * smoothstep(0.42, 0.16, static_sat)
+        * (1.0 - m.r)
+        * castle_solid;
+
+    var raw = raw_static;
+    if sky_flow_mask > 0.01 {
+        let sky_flow = vec2<f32>(0.055 * (0.7 + wind * 0.5), 0.004) + brush * 1.6;
+        let adv_sky = sample_flow_advected(sample_uv, sky_flow, 0.14, t);
+        raw = mix(raw, adv_sky, sky_flow_mask * 0.92);
+    }
+    if painted_mist_mask > 0.01 {
+        // Gentle V-valley curl matching the real mountain gorge topography
+        let curl_y = sin(uv.x * 7.0 - t * 0.4) * 0.008;
+        let mist_flow = vec2<f32>(0.048 * (0.75 + wind * 0.6), curl_y) + brush * 2.2;
+        let adv_mist = sample_flow_advected(sample_uv, mist_flow, 0.22, t);
+        raw = mix(raw, adv_mist, painted_mist_mask * 0.88);
+    }
+
     let lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
 
-    // Exact same split-tone cinema grading curve as `entity.wgsl`
+    // Unified linear split-tone cinema lighting (shared identically with entity.wgsl!)
     let shadow_w = 1.0 - smoothstep(0.06, 0.46, lum);
     let high_w = smoothstep(0.24, 0.85, lum);
     let golden_factor = clamp((u.sun_color.w - 0.50) * 2.1, 0.0, 1.0) * (1.0 - smoothstep(0.50, 0.90, night));
@@ -165,33 +203,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(col, col * (vec3<f32>(1.18, 0.64, 0.56) + sun_l * 0.65), golden_factor * (0.34 + 0.38 * high_w) * (1.0 - dawn_cool * 0.72));
     col *= mix(1.0, 0.84, shadow_w * (0.35 + 0.45 * night));
 
-    // Shimmering dappled sunlight gliding across the open meadow
+    // Gentle dappled sunlight gliding across the meadow
     let dap_n = lut_noise(vec2<f32>(uv.x * 1.9 + t * 0.012, uv.y * 2.3 - t * 0.006));
     let dappled = smoothstep(0.46, 0.82, dap_n) * (1.0 - m.r) * (1.0 - night);
-    col += raw * sun_l * dappled * 0.28;
+    col += raw * sun_l * dappled * 0.26;
 
-    // ------------------------------------------------------------------
-    // Clean Sky Atmosphere + Subtle Moon & Twinkling Stars
-    // (Real drifting photographic cloud & alpine mist cards are rendered right on top!)
-    // ------------------------------------------------------------------
+    // Sky atmosphere tint preserving real painted cloud contrast
     let sky_grad = mix(sky_top_l, sky_hor_l, pow(smoothstep(0.0, 0.54, uv.y), 1.15));
-    let sky_blend = m.r * clamp(0.42 + night * 0.46 + golden_factor * 0.40, 0.0, 0.88);
+    let sky_blend = m.r * clamp(0.40 + night * 0.46 + golden_factor * 0.38, 0.0, 0.86);
     col = mix(col, sky_grad * (0.38 + 1.05 * lum), sky_blend);
 
-    // Subtle veiled crescent moon & twinkling stars inside open sky (BEHIND drifting cloud cards & vines!)
+    // Sun / moon glow, crescent moon, stars & shooting star (true HDR radiance!)
     var d_disc = uv - disc_pos;
     d_disc.x *= aspect;
     let disc_dist = length(d_disc);
     let glow_mask = smoothstep(0.72, 0.12, uv.y) * (0.22 + 0.78 * m.r);
-    col += sun_l * exp(-disc_dist * 2.4) * u.sky_top.w * glow_mask * mix(0.50, 0.14, night);
+    col += sun_l * exp(-disc_dist * 2.4) * u.sky_top.w * glow_mask * mix(0.55, 0.16, night);
 
     if u.astro_and_particles.x > 0.02 && m.r > 0.16 {
         let moon_r = 0.030;
         let moon = 1.0 - smoothstep(moon_r * 0.78, moon_r * 1.08, disc_dist);
         let cut = length(d_disc - vec2<f32>(moon_r * 0.38, -moon_r * 0.12));
         let crescent = moon * smoothstep(moon_r * 0.68, moon_r * 0.96, cut);
-        let halo = exp(-disc_dist * 9.5) * 0.22 + exp(-disc_dist * 3.2) * 0.06;
-        col += srgb_to_lin(vec3<f32>(0.88, 0.93, 1.0)) * (crescent * 0.80 + halo) * u.astro_and_particles.x * m.r;
+        let halo = exp(-disc_dist * 8.5) * 0.26 + exp(-disc_dist * 3.0) * 0.07;
+        col += srgb_to_lin(vec3<f32>(0.90, 0.94, 1.0)) * (crescent * 1.15 + halo) * u.astro_and_particles.x * m.r;
     }
 
     if u.astro_and_particles.y > 0.02 && m.r > 0.30 && uv.y < 0.52 {
@@ -204,11 +239,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let cur_boost = 1.0 + exp(-dot(cd, cd) * 28.0) * pointer_energy * 2.2;
             let twinkle = 0.48 + 0.52 * sin(t * (1.7 + sr * 4.5) + sr * 60.0);
             let s = exp(-dot(cell, cell) * 90.0) * twinkle * cur_boost;
-            col += vec3<f32>(0.84, 0.91, 1.0) * s * m.r * (1.0 - smoothstep(0.24, 0.48, uv.y)) * u.astro_and_particles.y * 0.90;
+            col += vec3<f32>(0.92, 0.96, 1.0) * s * m.r * (1.0 - smoothstep(0.24, 0.48, uv.y)) * u.astro_and_particles.y * 1.25;
         }
     }
 
-    // Graceful shooting star on night sky click (occluded naturally behind clouds & vines!)
     if u.shooting_star.w > 0.5 && uv.y < 0.54 {
         let p = u.shooting_star.z;
         let head = u.shooting_star.xy + vec2<f32>(0.34, 0.16) * p;
@@ -221,7 +255,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let fade = (1.0 - smoothstep(0.0, 0.22, max(along, 0.0))) * smoothstep(0.0, 0.12, p) * (1.0 - smoothstep(0.75, 1.0, p));
             let streak = exp(-perp * perp * 320000.0) * fade;
             let orb = exp(-dot(rel, rel) * 18000.0) * smoothstep(0.0, 0.10, p) * (1.0 - smoothstep(0.78, 1.0, p));
-            col += srgb_to_lin(vec3<f32>(0.98, 0.94, 0.86)) * (streak * 1.15 + orb * 1.8) * (0.28 + 0.72 * night);
+            col += srgb_to_lin(vec3<f32>(1.0, 0.96, 0.88)) * (streak * 1.55 + orb * 2.4) * (0.30 + 0.70 * night);
         }
     }
 
@@ -232,34 +266,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let rays = pow(max(sin(ray_proj * 20.0 + t * 0.12) * 0.5 + 0.5, 0.0), 5.0)
             * exp(-abs(uv.x - disc_pos.x) * 1.25)
             * (1.0 - smoothstep(0.20, 0.86, uv.y));
-        col += sun_l * rays * ray_str * mix(0.26, 0.04, night);
+        col += sun_l * rays * ray_str * mix(0.28, 0.04, night);
     }
 
-    // Interactive daytime cloud-parting sunbeam breakthrough OR soft natural night moonlight bloom!
-    // (NO artificial soap-bubble rings!)
+    // Interactive daytime cloud-parting sunbeam OR soft natural moonlight bloom (NO hard rings!)
     if u.sky_event.z > 0.01 {
         let se_pos = u.sky_event.xy;
         let se_str = u.sky_event.z;
         var se_d = uv - se_pos;
         se_d.x *= aspect;
         if u.sky_event.w > 0.5 {
-            // Soft, natural silver moonlight bloom washing over nearby clouds & ridges
             let dist = length(se_d);
-            let bloom = (exp(-dist * 3.8) * 0.42 + exp(-dist * 1.6) * 0.14) * se_str;
-            col += srgb_to_lin(vec3<f32>(0.84, 0.91, 1.0)) * bloom * (0.40 + 0.60 * m.r);
+            let bloom = (exp(-dist * 3.6) * 0.50 + exp(-dist * 1.5) * 0.16) * se_str;
+            col += srgb_to_lin(vec3<f32>(0.86, 0.92, 1.0)) * bloom * (0.40 + 0.60 * m.r);
         } else {
-            // Daytime cloud parting: warm golden breakthrough shaft pouring down into the valley!
-            let cloud_glow = exp(-length(se_d) * 3.4) * se_str * 0.65;
+            let cloud_glow = exp(-length(se_d) * 3.4) * se_str * 0.72;
             let beam_proj = (uv.x - se_pos.x) * 0.86 - (uv.y - se_pos.y) * 0.35;
             let shaft = exp(-pow(beam_proj / (0.09 + max(uv.y - se_pos.y, 0.0) * 0.28), 2.0))
                 * smoothstep(se_pos.y - 0.04, se_pos.y + 0.14, uv.y)
                 * (1.0 - smoothstep(0.60, 0.96, uv.y));
             let rays = 0.62 + 0.38 * sin(beam_proj * 36.0 + t * 0.4);
-            col += sun_l * (cloud_glow + shaft * rays * se_str * 0.40);
+            col += sun_l * (cloud_glow + shaft * rays * se_str * 0.44);
         }
     }
 
-    // Distant baroque chateau candlelight windows (positioned accurately at ~0.635, 0.475)
+    // Distant baroque chateau HDR candlelight windows (bloom naturally in composite.wgsl!)
     let castle_vis = max(u.parallax_and_cfg.w * night, castle_boost * 0.95);
     if castle_vis > 0.02 {
         let fl_a = 0.74 + 0.26 * sin(t * 1.55) * sin(t * 0.67 + 0.8);
@@ -272,26 +303,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let w5 = vec2<f32>((uv.x - (cpos.x + 0.014)) * aspect, uv.y - (cpos.y + 0.012));
         let base_p = exp(-dot(w1, w1) * 30000.0) * fl_a + exp(-dot(w2, w2) * 34000.0) * fl_b + exp(-dot(w3, w3) * 38000.0) * fl_a * 0.82;
         let extra_p = (exp(-dot(w4, w4) * 32000.0) * fl_b + exp(-dot(w5, w5) * 30000.0) * fl_a) * castle_boost;
-        let aura = exp(-dot(w3, w3) * (2200.0 - min(castle_boost, 1.0) * 900.0)) * (0.07 + castle_boost * 0.24);
-        col += srgb_to_lin(vec3<f32>(1.0, 0.74, 0.36)) * (base_p * (0.90 + castle_boost * 1.1) + extra_p * 1.25 + aura) * castle_vis;
+        let aura = exp(-dot(w3, w3) * (2200.0 - min(castle_boost, 1.0) * 900.0)) * (0.09 + castle_boost * 0.26);
+        col += srgb_to_lin(vec3<f32>(1.0, 0.76, 0.38)) * (base_p * (1.25 + castle_boost * 1.2) + extra_p * 1.55 + aura) * castle_vis;
     }
 
-    // Soft diffused air warmth on clicks (NO harsh circular radar ring!)
+    // Soft diffused air warmth on click (no circular outlines!)
     var click_warmth = 0.0;
     for (var i = 0; i < 8; i++) {
         let imp = u.impulses[i];
         if imp.z > 0.02 {
             var rd = uv - imp.xy;
             rd.x *= aspect;
-            click_warmth += exp(-dot(rd, rd) * 32.0) * imp.z;
+            click_warmth += exp(-dot(rd, rd) * 28.0) * imp.z;
         }
     }
     if click_warmth > 0.005 {
-        col += mix(sun_l, srgb_to_lin(vec3<f32>(1.0, 0.90, 0.68)), 0.45) * min(click_warmth, 0.9) * mix(0.08, 0.16, night);
+        col += mix(sun_l, srgb_to_lin(vec3<f32>(1.0, 0.90, 0.68)), 0.45) * min(click_warmth, 0.85) * mix(0.08, 0.16, night);
     }
 
-    let vp = uv - vec2<f32>(0.5, 0.48);
-    let vign = 1.0 - smoothstep(0.42, 0.98, length(vp * vec2<f32>(1.06, 1.0))) * mix(0.22, 0.38, night);
-    col = tone_map_aces(max(col, vec3<f32>(0.0)) * vign * mix(1.32, 1.38, night) * u.sky_horizon.w);
-    return vec4<f32>(col, 1.0);
+    // Output pure LINEAR HDR radiance (NO ACES / NO vignette here!)
+    return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }
