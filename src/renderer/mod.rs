@@ -1,29 +1,31 @@
-//! Lightweight single-pass `wgpu` renderer with strict 3-tier hardware fallback:
-//!   1. Discrete GPU (High)
-//!   2. Integrated GPU (Medium)
-//!   3. Virtual GPU (Medium/Low)
-//!   4. CPU Software Renderer: Windows WARP (DX12) / Linux llvmpipe-lavapipe (Vulkan) (Low)
+//! Lightweight single-pass `wgpu` renderer for the true 2.5D independent-entity scene graph!
+//! Renders in ONE pass (zero extra FBOs, zero heavy game engine, zero new `unsafe`):
+//!   1. Unobstructed background (`bg_clean.jpg` with locked chateau, moon, stars, shooting star, mist)
+//!   2. 22 depth-sorted independent botanical entities (`texture_2d_array` + per-entity spring physics)
+//!   3. Stateless GPU-instanced petals & companion fireflies
 //!
-//! Includes automatic runtime fallback blacklist if device creation fails or hits DeviceLost.
+//! Hardware fallback: Discrete GPU -> Integrated GPU -> Virtual GPU -> Software (WARP / llvmpipe).
 
 mod assets;
 
 use crate::block_on::block_on;
 use crate::config::AdapterPreference;
+use crate::scene::entities::{EntityInstance, EntityScene, SPRITE_COUNT};
 use crate::scene::time_of_day::LightingParams;
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::{
     AdapterInfo, Backend, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
-    Buffer, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorTargetState,
-    ColorWrites, CommandEncoderDescriptor, Device, DeviceDescriptor, DeviceType, Extent3d,
-    Features, FilterMode, FragmentState, Instance, InstanceDescriptor, Limits, LoadOp, Operations,
-    PipelineLayoutDescriptor, PowerPreference, Queue, RenderPassColorAttachment,
+    BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType,
+    BlendState, Buffer, BufferAddress, BufferBindingType, BufferDescriptor, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, Device, DeviceDescriptor, DeviceType,
+    Extent3d, Features, FilterMode, FragmentState, Instance, InstanceDescriptor, Limits, LoadOp,
+    Operations, PipelineLayoutDescriptor, PowerPreference, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
     SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages,
     StoreOp, Surface, SurfaceConfiguration, SurfaceError, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages, TextureViewDimension, VertexState,
+    TextureFormat, TextureSampleType, TextureUsages, TextureViewDimension, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 use winit::window::Window;
 
@@ -89,10 +91,13 @@ pub struct SceneUniform {
     pub mist_color: [f32; 4],
     pub light_and_disc: [f32; 4],
     pub astro_and_particles: [f32; 4],
+    pub cursor_and_state: [f32; 4],
+    pub shooting_star: [f32; 4],
     pub impulses: [[f32; 4]; 8],
 }
 
 impl SceneUniform {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_state(
         time: f32,
         wind: f32,
@@ -101,6 +106,8 @@ impl SceneUniform {
         quality_level: f32,
         distant_ember_enabled: bool,
         light: &LightingParams,
+        cursor_and_state: [f32; 4],
+        shooting_star: [f32; 4],
         impulses: [[f32; 4]; 8],
     ) -> Self {
         Self {
@@ -115,12 +122,7 @@ impl SceneUniform {
                     0.0
                 },
             ],
-            sky_top: [
-                light.sky_top[0],
-                light.sky_top[1],
-                light.sky_top[2],
-                light.sun_glow,
-            ],
+            sky_top: [light.sky_top[0], light.sky_top[1], light.sky_top[2], light.sun_glow],
             sky_horizon: [
                 light.sky_horizon[0],
                 light.sky_horizon[1],
@@ -163,9 +165,18 @@ impl SceneUniform {
                 light.firefly_alpha,
                 light.petal_alpha,
             ],
+            cursor_and_state,
+            shooting_star,
             impulses,
         }
     }
+}
+
+struct EntityPass {
+    pipeline: RenderPipeline,
+    bind_group: BindGroup,
+    instance_buf: Buffer,
+    max_instances: u32,
 }
 
 pub struct Renderer {
@@ -174,6 +185,7 @@ pub struct Renderer {
     device: Device,
     queue: Queue,
     scene_pipeline: RenderPipeline,
+    entity_pass: Option<EntityPass>,
     particle_pipeline: RenderPipeline,
     uniform_buf: Buffer,
     bind_group: BindGroup,
@@ -185,7 +197,7 @@ fn backend_rank(backend: Backend) -> u8 {
     #[cfg(windows)]
     {
         match backend {
-            Backend::Dx12 => 0, // Best Windows backend + native WARP software adapter
+            Backend::Dx12 => 0,
             Backend::Vulkan => 1,
             Backend::Gl => 2,
             _ => 3,
@@ -194,7 +206,7 @@ fn backend_rank(backend: Backend) -> u8 {
     #[cfg(not(windows))]
     {
         match backend {
-            Backend::Vulkan => 0, // Native lavapipe/llvmpipe fallback support
+            Backend::Vulkan => 0,
             Backend::Gl => 1,
             _ => 2,
         }
@@ -232,8 +244,6 @@ fn tier_for_device_type(dt: DeviceType) -> RenderTier {
     }
 }
 
-/// Generate a compact 256×256 tileable value-noise LUT once at startup.
-/// CPU buffer is dropped immediately after upload to GPU (zero resident RAM overhead).
 fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
     fn hash_wrap(ix: i32, iy: i32, period: i32) -> f32 {
         let x = ix.rem_euclid(period) as u32;
@@ -242,7 +252,6 @@ fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
         h = (h ^ (h >> 13)).wrapping_mul(1274126177);
         ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
     }
-
     fn smooth_grid(u: f32, v: f32, period: i32) -> f32 {
         let x = u * period as f32;
         let y = v * period as f32;
@@ -252,17 +261,12 @@ fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
         let fy = y - iy as f32;
         let sx = fx * fx * (3.0 - 2.0 * fx);
         let sy = fy * fy * (3.0 - 2.0 * fy);
-
         let a = hash_wrap(ix, iy, period);
         let b = hash_wrap(ix + 1, iy, period);
         let c = hash_wrap(ix, iy + 1, period);
         let d = hash_wrap(ix + 1, iy + 1, period);
-
-        let top = a + (b - a) * sx;
-        let bot = c + (d - c) * sx;
-        top + (bot - top) * sy
+        (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy
     }
-
     let mut data = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         let v = y as f32 / size as f32;
@@ -278,14 +282,46 @@ fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
     data
 }
 
-/// Upload noise LUT + optional painted scene & auto-computed control mask.
-/// All CPU pixel buffers are immediately dropped after `queue.write_texture`.
+struct SceneResources {
+    bgl: BindGroupLayout,
+    bg: BindGroup,
+    bg_shader_src: &'static str,
+    entity_pass: Option<EntityPass>,
+}
+
+fn entity_instance_layout() -> VertexBufferLayout<'static> {
+    const ATTRS: [VertexAttribute; 3] = [
+        VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: VertexFormat::Float32x4,
+        },
+        VertexAttribute {
+            offset: 16,
+            shader_location: 1,
+            format: VertexFormat::Float32x4,
+        },
+        VertexAttribute {
+            offset: 32,
+            shader_location: 2,
+            format: VertexFormat::Float32x4,
+        },
+    ];
+    VertexBufferLayout {
+        array_stride: std::mem::size_of::<EntityInstance>() as BufferAddress,
+        step_mode: VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
 fn build_scene_resources(
     device: &Device,
     queue: &Queue,
+    format: TextureFormat,
     uniform_buf: &Buffer,
     loaded_scene: Option<assets::LoadedScene>,
-) -> (wgpu::BindGroupLayout, BindGroup, &'static str, bool) {
+    max_entities: u32,
+) -> SceneResources {
     let lut_size = 256u32;
     let noise_tex = device.create_texture(&TextureDescriptor {
         label: Some("mist-noise-lut"),
@@ -324,7 +360,7 @@ fn build_scene_resources(
         );
     }
     let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let noise_samp = device.create_sampler(&SamplerDescriptor {
+    let shared_samp = device.create_sampler(&SamplerDescriptor {
         label: Some("shared-linear-sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
@@ -334,18 +370,34 @@ fn build_scene_resources(
         mipmap_filter: FilterMode::Nearest,
         ..Default::default()
     });
+    let clamp_samp = device.create_sampler(&SamplerDescriptor {
+        label: Some("entity-clamp-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: FilterMode::Nearest,
+        ..Default::default()
+    });
 
     if let Some(scene) = loaded_scene {
         log::info!(
-            "原画尺寸 {}x{} | 控制遮罩 {}x{} | 路径={}",
+            "场景背景 {}x{} | 控制遮罩 {}x{} | 独立实体={} | 路径={}",
             scene.width,
             scene.height,
             scene.mask_width,
             scene.mask_height,
+            if scene.sprite_layers_rgba.is_some() {
+                "5类透明元件 (texture_2d_array)"
+            } else {
+                "无"
+            },
             scene.source_path.display()
         );
+
         let scene_tex = device.create_texture(&TextureDescriptor {
-            label: Some("scene-artwork-srgb"),
+            label: Some("bg-clean-srgb"),
             size: Extent3d {
                 width: scene.width,
                 height: scene.height,
@@ -379,7 +431,7 @@ fn build_scene_resources(
         );
 
         let mask_tex = device.create_texture(&TextureDescriptor {
-            label: Some("scene-fx-mask"),
+            label: Some("bg-fx-mask"),
             size: Extent3d {
                 width: scene.mask_width,
                 height: scene.mask_height,
@@ -411,12 +463,171 @@ fn build_scene_resources(
                 depth_or_array_layers: 1,
             },
         );
-        // `scene` (CPU RGBA buffers) dropped immediately at end of this block!
+
+        // Build optional 5-layer RGBA texture array for independent botanical entities!
+        let entity_pass = scene.sprite_layers_rgba.as_ref().map(|layers| {
+            let sz = scene.sprite_size;
+            let sprite_tex = device.create_texture(&TextureDescriptor {
+                label: Some("botanical-entities-array"),
+                size: Extent3d {
+                    width: sz,
+                    height: sz,
+                    depth_or_array_layers: SPRITE_COUNT as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8UnormSrgb,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &sprite_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                layers,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(sz * 4),
+                    rows_per_image: Some(sz),
+                },
+                Extent3d {
+                    width: sz,
+                    height: sz,
+                    depth_or_array_layers: SPRITE_COUNT as u32,
+                },
+            );
+            let sprite_view = sprite_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+
+            let e_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some("entity-bgl"),
+                entries: &[
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX_FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let e_bg = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("entity-bg"),
+                layout: &e_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&noise_view),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(&clamp_samp),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::TextureView(&sprite_view),
+                    },
+                ],
+            });
+            let e_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("entity-layout"),
+                bind_group_layouts: &[&e_bgl],
+                push_constant_ranges: &[],
+            });
+            let e_shader = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("entity-wgsl"),
+                source: ShaderSource::Wgsl(include_str!("shaders/entity.wgsl").into()),
+            });
+            let e_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("entity-pipeline"),
+                layout: Some(&e_layout),
+                vertex: VertexState {
+                    module: &e_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[entity_instance_layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &e_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            let instance_buf = device.create_buffer(&BufferDescriptor {
+                label: Some("entity-instances"),
+                size: (max_entities as usize * std::mem::size_of::<EntityInstance>()) as u64,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            EntityPass {
+                pipeline: e_pipeline,
+                bind_group: e_bg,
+                instance_buf,
+                max_instances: max_entities,
+            }
+        });
+
+        let has_entities = entity_pass.is_some();
+        let bg_shader_src = if has_entities {
+            include_str!("shaders/bg_clean.wgsl")
+        } else {
+            include_str!("shaders/scene_artwork.wgsl")
+        };
+
         let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
         let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("artwork-bgl"),
+            label: Some("bg-bgl"),
             entries: &[
                 BindGroupLayoutEntry {
                     binding: 0,
@@ -467,7 +678,7 @@ fn build_scene_resources(
             ],
         });
         let bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("artwork-bg"),
+            label: Some("bg-bg"),
             layout: &bgl,
             entries: &[
                 BindGroupEntry {
@@ -480,7 +691,7 @@ fn build_scene_resources(
                 },
                 BindGroupEntry {
                     binding: 2,
-                    resource: BindingResource::Sampler(&noise_samp),
+                    resource: BindingResource::Sampler(&shared_samp),
                 },
                 BindGroupEntry {
                     binding: 3,
@@ -492,7 +703,14 @@ fn build_scene_resources(
                 },
             ],
         });
-        return (bgl, bg, include_str!("shaders/scene_artwork.wgsl"), true);
+
+        // `scene` (all CPU RGBA buffers) dropped immediately here!
+        return SceneResources {
+            bgl,
+            bg,
+            bg_shader_src,
+            entity_pass,
+        };
     }
 
     let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -540,11 +758,53 @@ fn build_scene_resources(
             },
             BindGroupEntry {
                 binding: 2,
-                resource: BindingResource::Sampler(&noise_samp),
+                resource: BindingResource::Sampler(&shared_samp),
             },
         ],
     });
-    (bgl, bg, include_str!("shaders/scene.wgsl"), false)
+    SceneResources {
+        bgl,
+        bg,
+        bg_shader_src: include_str!("shaders/scene.wgsl"),
+        entity_pass: None,
+    }
+}
+
+fn pick_headless_adapter(pref: AdapterPreference) -> Result<(wgpu::Adapter, Device, Queue, RenderTier), String> {
+    #[cfg(windows)]
+    let backends = Backends::DX12 | Backends::VULKAN;
+    #[cfg(not(windows))]
+    let backends = Backends::VULKAN;
+
+    let instance = Instance::new(&InstanceDescriptor {
+        backends,
+        ..Default::default()
+    });
+    let mut candidates = instance.enumerate_adapters(backends);
+    candidates.sort_by_key(|a| {
+        let info = a.get_info();
+        (
+            device_type_rank(info.device_type, pref).unwrap_or(250),
+            backend_rank(info.backend),
+        )
+    });
+    let adapter = candidates
+        .into_iter()
+        .find(|a| device_type_rank(a.get_info().device_type, pref).is_some())
+        .ok_or_else(|| "无可用离屏渲染适配器".to_string())?;
+    let tier = tier_for_device_type(adapter.get_info().device_type);
+    let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    let (device, queue) = block_on(adapter.request_device(
+        &DeviceDescriptor {
+            label: Some("livedesk-headless"),
+            required_features: Features::empty(),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        },
+        None,
+    ))
+    .map_err(|e| format!("离屏设备初始化失败: {e}"))?;
+    Ok((adapter, device, queue, tier))
 }
 
 impl Renderer {
@@ -588,8 +848,6 @@ impl Renderer {
     where
         F: Fn(&Instance) -> Result<Surface<'static>, wgpu::CreateSurfaceError>,
     {
-        // Probe primary backend first to keep startup fast and avoid unnecessary GL/EGL init.
-        // Only fall back to secondary GL backend if primary yields no usable adapter.
         #[cfg(windows)]
         let backend_passes = [Backends::DX12, Backends::VULKAN, Backends::GL];
         #[cfg(not(windows))]
@@ -606,13 +864,13 @@ impl Renderer {
             let Ok(surface) = create_surface(&instance) else {
                 continue;
             };
-
             let mut candidates = instance.enumerate_adapters(backends);
             candidates.sort_by_key(|a| {
                 let info = a.get_info();
-                let tr = device_type_rank(info.device_type, pref).unwrap_or(250);
-                let br = backend_rank(info.backend);
-                (tr, br)
+                (
+                    device_type_rank(info.device_type, pref).unwrap_or(250),
+                    backend_rank(info.backend),
+                )
             });
 
             let mut picked: Option<(wgpu::Adapter, Device, Queue)> = None;
@@ -625,9 +883,8 @@ impl Renderer {
                     log::warn!("适配器 {} ({:?}) 不支持当前窗口表面，跳过", info.name, info.backend);
                     continue;
                 }
-
                 let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-                let dev_res = block_on(adapter.request_device(
+                match block_on(adapter.request_device(
                     &DeviceDescriptor {
                         label: Some("livedesk-device"),
                         required_features: Features::empty(),
@@ -635,9 +892,7 @@ impl Renderer {
                         memory_hints: wgpu::MemoryHints::MemoryUsage,
                     },
                     None,
-                ));
-
-                match dev_res {
+                )) {
                     Ok((device, queue)) => {
                         picked = Some((adapter, device, queue));
                         break;
@@ -655,7 +910,6 @@ impl Renderer {
             last_instance_surface = Some((instance, surface));
         }
 
-        // Last-resort explicit fallback adapter (e.g. Windows WARP / Linux llvmpipe).
         if chosen.is_none() {
             log::warn!("未找到可用硬件适配器，尝试强制启用软件渲染 fallback adapter...");
             let (instance, surface) = match last_instance_surface {
@@ -665,8 +919,7 @@ impl Renderer {
                         backends: Backends::PRIMARY | Backends::GL,
                         ..Default::default()
                     });
-                    let surf = create_surface(&inst)
-                        .map_err(|e| format!("创建渲染表面失败: {e}"))?;
+                    let surf = create_surface(&inst).map_err(|e| format!("创建渲染表面失败: {e}"))?;
                     (inst, surf)
                 }
             };
@@ -676,7 +929,6 @@ impl Renderer {
                 force_fallback_adapter: true,
             }))
             .ok_or_else(|| "无法找到任何可用 GPU 或软件渲染适配器".to_string())?;
-
             let limits = Limits::downlevel_webgl2_defaults().using_resolution(fb.limits());
             let (device, queue) = block_on(fb.request_device(
                 &DeviceDescriptor {
@@ -694,7 +946,6 @@ impl Renderer {
         let (_instance, surface, adapter, device, queue) = chosen.unwrap();
         let adapter_info = adapter.get_info();
         let tier = tier_for_device_type(adapter_info.device_type);
-
         log::info!(
             "已选择渲染器: {} | 后端={:?} | 类型={:?} | 档位={}",
             adapter_info.name,
@@ -710,13 +961,12 @@ impl Renderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
-
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo, // Low-power vsync, never spins GPU
+            present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 1,
@@ -731,23 +981,16 @@ impl Renderer {
         });
 
         let loaded_scene = assets::load_scene_for_tier(tier);
-        let (scene_bgl, bind_group, scene_shader_src, using_artwork) =
-            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
-        if using_artwork {
-            log::info!("已加载精细概念原画资源并启用 2.5D 实时重光照管线");
-        } else {
-            log::info!("未发现外部原画资源，使用内置程序化占位场景");
-        }
+        let res = build_scene_resources(&device, &queue, format, &uniform_buf, loaded_scene, 64);
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("livedesk-layout"),
-            bind_group_layouts: &[&scene_bgl],
+            bind_group_layouts: &[&res.bgl],
             push_constant_ranges: &[],
         });
-
         let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("scene-wgsl"),
-            source: ShaderSource::Wgsl(scene_shader_src.into()),
+            label: Some("bg-wgsl"),
+            source: ShaderSource::Wgsl(res.bg_shader_src.into()),
         });
         let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("particles-wgsl"),
@@ -755,7 +998,7 @@ impl Renderer {
         });
 
         let scene_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("scene-pipeline"),
+            label: Some("bg-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: VertexState {
                 module: &scene_shader,
@@ -779,7 +1022,6 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
-
         let particle_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("particle-pipeline"),
             layout: Some(&pipeline_layout),
@@ -812,9 +1054,10 @@ impl Renderer {
             device,
             queue,
             scene_pipeline,
+            entity_pass: res.entity_pass,
             particle_pipeline,
             uniform_buf,
-            bind_group,
+            bind_group: res.bg,
             tier,
             adapter_info,
         })
@@ -832,22 +1075,36 @@ impl Renderer {
         self.config.width.max(1) as f32 / self.config.height.max(1) as f32
     }
 
-    pub fn render(&mut self, uniform: &SceneUniform) -> Result<(), SurfaceError> {
+    pub fn render(
+        &mut self,
+        uniform: &SceneUniform,
+        instances: &[EntityInstance],
+    ) -> Result<(), SurfaceError> {
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniform));
+
+        let draw_entities = if let Some(ep) = self.entity_pass.as_ref() {
+            let count = instances.len().min(ep.max_instances as usize);
+            if count > 0 {
+                self.queue
+                    .write_buffer(&ep.instance_buf, 0, bytemuck::cast_slice(&instances[..count]));
+            }
+            count as u32
+        } else {
+            0
+        };
 
         let output = self.surface.get_current_texture()?;
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("livedesk-encoder"),
             });
 
-        // Single main render pass: scene layers + flowing mist + stateless GPU-instanced particles.
+        // Single main render pass: clean bg -> independent entities (Z-sorted) -> particles.
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("main-pass"),
@@ -868,6 +1125,16 @@ impl Renderer {
             pass.set_pipeline(&self.scene_pipeline);
             pass.draw(0..3, 0..1);
 
+            if let Some(ep) = self.entity_pass.as_ref() {
+                if draw_entities > 0 {
+                    pass.set_pipeline(&ep.pipeline);
+                    pass.set_bind_group(0, &ep.bind_group, &[]);
+                    pass.set_vertex_buffer(0, ep.instance_buf.slice(..));
+                    pass.draw(0..6, 0..draw_entities);
+                }
+            }
+
+            pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.particle_pipeline);
             pass.draw(0..6, 0..self.tier.particle_count());
         }
@@ -877,8 +1144,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Headless offscreen render to binary PPM (`P6`) for automated Linux/CI visual checks.
-    /// Zero extra image crate dependencies.
     pub fn render_snapshot_ppm(
         path: &str,
         width: u32,
@@ -887,43 +1152,8 @@ impl Renderer {
         hour: f32,
         distant_ember_enabled: bool,
     ) -> Result<(AdapterInfo, RenderTier, [f32; 3]), String> {
-        #[cfg(windows)]
-        let backends = Backends::DX12 | Backends::VULKAN;
-        #[cfg(not(windows))]
-        let backends = Backends::VULKAN;
-
-        let instance = Instance::new(&InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
-        let mut candidates = instance.enumerate_adapters(backends);
-        candidates.sort_by_key(|a| {
-            let info = a.get_info();
-            (
-                device_type_rank(info.device_type, pref).unwrap_or(250),
-                backend_rank(info.backend),
-            )
-        });
-
-        let adapter = candidates
-            .into_iter()
-            .find(|a| device_type_rank(a.get_info().device_type, pref).is_some())
-            .ok_or_else(|| "无可用离屏渲染适配器".to_string())?;
+        let (adapter, device, queue, tier) = pick_headless_adapter(pref)?;
         let info = adapter.get_info();
-        let tier = tier_for_device_type(info.device_type);
-
-        let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let (device, queue) = block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: Some("livedesk-snapshot"),
-                required_features: Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .map_err(|e| format!("离屏设备初始化失败: {e}"))?;
-
         let format = TextureFormat::Rgba8UnormSrgb;
         let target = device.create_texture(&TextureDescriptor {
             label: Some("snapshot-target"),
@@ -941,43 +1171,35 @@ impl Renderer {
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let light = crate::scene::time_of_day::evaluate(hour);
-        let uniform = SceneUniform::from_state(
-            2.4,
-            0.55,
-            width as f32 / height as f32,
-            [0.0, 0.0],
-            tier.quality_level(),
-            distant_ember_enabled,
-            &light,
-            [[0.0; 4]; 8],
-        );
         let uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snapshot-uniform"),
             size: std::mem::size_of::<SceneUniform>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
-
-        let loaded_scene = assets::load_scene_for_tier(tier);
-        let (bgl, bg, scene_shader_src, _) =
-            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
+        let res = build_scene_resources(
+            &device,
+            &queue,
+            format,
+            &uniform_buf,
+            assets::load_scene_for_tier(tier),
+            64,
+        );
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("snap-layout"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&res.bgl],
             push_constant_ranges: &[],
         });
         let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("scene-wgsl"),
-            source: ShaderSource::Wgsl(scene_shader_src.into()),
+            label: Some("bg-wgsl"),
+            source: ShaderSource::Wgsl(res.bg_shader_src.into()),
         });
         let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("particles-wgsl"),
             source: ShaderSource::Wgsl(include_str!("shaders/particles.wgsl").into()),
         });
         let scene_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("snap-scene"),
+            label: Some("snap-bg"),
             layout: Some(&layout),
             vertex: VertexState {
                 module: &scene_shader,
@@ -1027,6 +1249,27 @@ impl Renderer {
             cache: None,
         });
 
+        let entities = EntityScene::new();
+        let aspect = width as f32 / height as f32;
+        let instances = entities.build_instances(aspect, [0.0, 0.0]);
+        let light = crate::scene::time_of_day::evaluate(hour);
+        let uniform = SceneUniform::from_state(
+            2.4,
+            0.55,
+            aspect,
+            [0.0, 0.0],
+            tier.quality_level(),
+            distant_ember_enabled,
+            &light,
+            [0.5, 0.5, 0.0, 0.0],
+            [0.0; 4],
+            [[0.0; 4]; 8],
+        );
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+        if let Some(ep) = res.entity_pass.as_ref() {
+            queue.write_buffer(&ep.instance_buf, 0, bytemuck::cast_slice(&instances));
+        }
+
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded_bpr = width * 4;
         let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
@@ -1038,7 +1281,7 @@ impl Renderer {
         });
 
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("snap-encoder"),
+            label: Some("snap-enc"),
         });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -1055,9 +1298,16 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &res.bg, &[]);
             pass.set_pipeline(&scene_pipeline);
             pass.draw(0..3, 0..1);
+            if let Some(ep) = res.entity_pass.as_ref() {
+                pass.set_pipeline(&ep.pipeline);
+                pass.set_bind_group(0, &ep.bind_group, &[]);
+                pass.set_vertex_buffer(0, ep.instance_buf.slice(..));
+                pass.draw(0..6, 0..instances.len() as u32);
+            }
+            pass.set_bind_group(0, &res.bg, &[]);
             pass.set_pipeline(&particle_pipeline);
             pass.draw(0..6, 0..tier.particle_count());
         }
@@ -1086,8 +1336,8 @@ impl Renderer {
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
         });
         device.poll(wgpu::Maintain::Wait);
         rx.recv()
@@ -1119,17 +1369,23 @@ impl Renderer {
         file.write_all(&rgb).map_err(|e| e.to_string())?;
 
         let count = (width * height) as f64;
-        let avg_rgb = [
-            (sum[0] / count) as f32,
-            (sum[1] / count) as f32,
-            (sum[2] / count) as f32,
-        ];
-        Ok((info, tier, avg_rgb))
+        Ok((
+            info,
+            tier,
+            [
+                (sum[0] / count) as f32,
+                (sum[1] / count) as f32,
+                (sum[2] / count) as f32,
+            ],
+        ))
     }
 
-    /// Headless multi-frame interaction demo sequence (reuses one GPU device/pipeline).
-    /// Demonstrates: rolling wind swaying the flowers -> cursor brushing left roses ->
-    /// cursor brushing right hydrangeas + click breeze ripple -> smooth dusk->night drift.
+    /// Headless multi-frame interaction demo proving TRUE independent-entity spring physics:
+    ///   0.0..1.8s  Pure spatial wind gusts (each rose/peony/fern/vine bends independently!)
+    ///   1.8..4.0s  Cursor parts the LEFT roses & peonies (revealing real unobstructed meadow!)
+    ///   4.0..5.8s  Cursor sweeps right hydrangeas & hanging vines + click blast ripple!
+    ///   5.8..7.2s  Cursor hovers & clicks distant chateau (warm candlelight windows awaken!)
+    ///   7.2..9.0s  Twilight sky click launches a shooting star & fireflies orbit cursor!
     pub fn render_interaction_demo_dir(
         dir: &str,
         width: u32,
@@ -1141,43 +1397,8 @@ impl Renderer {
     ) -> Result<(AdapterInfo, RenderTier, u32), String> {
         use std::io::Write;
         std::fs::create_dir_all(dir).map_err(|e| format!("创建演示目录失败: {e}"))?;
-
-        #[cfg(windows)]
-        let backends = Backends::DX12 | Backends::VULKAN;
-        #[cfg(not(windows))]
-        let backends = Backends::VULKAN;
-
-        let instance = Instance::new(&InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
-        let mut candidates = instance.enumerate_adapters(backends);
-        candidates.sort_by_key(|a| {
-            let info = a.get_info();
-            (
-                device_type_rank(info.device_type, pref).unwrap_or(250),
-                backend_rank(info.backend),
-            )
-        });
-        let adapter = candidates
-            .into_iter()
-            .find(|a| device_type_rank(a.get_info().device_type, pref).is_some())
-            .ok_or_else(|| "无可用离屏渲染适配器".to_string())?;
+        let (adapter, device, queue, tier) = pick_headless_adapter(pref)?;
         let info = adapter.get_info();
-        let tier = tier_for_device_type(info.device_type);
-
-        let limits = Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let (device, queue) = block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: Some("livedesk-demo"),
-                required_features: Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .map_err(|e| format!("离屏设备初始化失败: {e}"))?;
-
         let format = TextureFormat::Rgba8UnormSrgb;
         let target = device.create_texture(&TextureDescriptor {
             label: Some("demo-target"),
@@ -1194,31 +1415,35 @@ impl Renderer {
             view_formats: &[],
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-
         let uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("demo-uniform"),
             size: std::mem::size_of::<SceneUniform>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let loaded_scene = assets::load_scene_for_tier(tier);
-        let (bgl, bg, scene_shader_src, _) =
-            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
+        let res = build_scene_resources(
+            &device,
+            &queue,
+            format,
+            &uniform_buf,
+            assets::load_scene_for_tier(tier),
+            64,
+        );
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("demo-layout"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&res.bgl],
             push_constant_ranges: &[],
         });
         let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("scene-wgsl"),
-            source: ShaderSource::Wgsl(scene_shader_src.into()),
+            label: Some("bg-wgsl"),
+            source: ShaderSource::Wgsl(res.bg_shader_src.into()),
         });
         let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("particles-wgsl"),
             source: ShaderSource::Wgsl(include_str!("shaders/particles.wgsl").into()),
         });
         let scene_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("demo-scene"),
+            label: Some("demo-bg"),
             layout: Some(&layout),
             vertex: VertexState {
                 module: &scene_shader,
@@ -1278,14 +1503,15 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let aspect = width as f32 / height as f32;
         let total_frames = (fps as f32 * duration_secs).round().max(1.0) as u32;
         let dt = 1.0 / fps.max(1) as f32;
         let mut wind = crate::scene::wind::WindState::new();
+        let mut entities = EntityScene::new();
         let mut rgb = vec![0u8; (width * height * 3) as usize];
         let mut csv = std::fs::File::create(format!("{dir}/cursor.csv"))
             .map_err(|e| format!("创建 cursor.csv 失败: {e}"))?;
-        let mut clicked_left = false;
-        let mut clicked_right = false;
+        let mut clicked = [false; 4];
 
         for f in 0..total_frames {
             let t = f as f32 * dt;
@@ -1294,53 +1520,86 @@ impl Renderer {
             let mut cx = 0.5f32;
             let mut cy = 0.5f32;
 
-            // Choreographed real user interaction timeline (8s):
-            //  0.0..2.0s  Pure wind waves swaying the flowers & vines (dusk 18:25)
-            //  2.0..4.4s  Cursor sweeps through left roses/peonies + clicks ripple at 3.2s
-            //  4.4..6.6s  Cursor sweeps across right hydrangeas/poppies + clicks ripple at 5.5s
-            //  6.6..8.5s  Smooth evening transition toward twilight (19:35) with fireflies glowing
-            if (2.0..6.6).contains(&t) {
+            if t >= 1.8 && t < 4.0 {
                 show_cursor = 1;
-                if t < 4.4 {
-                    let u = (t - 2.0) / 2.4;
-                    cx = 0.08 + u * 0.30 + (u * std::f32::consts::PI * 2.0).sin() * 0.05;
-                    cy = 0.84 - (u * std::f32::consts::PI).sin() * 0.22;
-                    if !clicked_left && t >= 3.2 {
-                        clicked_left = true;
-                        click_flag = 1;
-                        wind.trigger_ripple(cx, cy);
-                    }
-                } else {
-                    let u = (t - 4.4) / 2.2;
-                    cx = 0.38 + u * 0.52;
-                    cy = 0.78 - (u * std::f32::consts::PI * 2.0).sin() * 0.14;
-                    if !clicked_right && t >= 5.5 {
-                        clicked_right = true;
-                        click_flag = 1;
-                        wind.trigger_ripple(cx, cy);
-                    }
+                let u = (t - 1.8) / 2.2;
+                cx = 0.04 + u * 0.30;
+                cy = 0.80 - (u * std::f32::consts::PI).sin() * 0.16;
+                if !clicked[0] && t >= 2.7 {
+                    clicked[0] = true;
+                    click_flag = 1;
+                    wind.trigger_ripple(cx, cy);
+                    entities.apply_click(cx, cy, aspect);
                 }
                 wind.set_cursor(cx, cy);
-            } else if t >= 6.6 {
-                show_cursor = 0;
-                wind.set_cursor(0.55, 0.52);
+                entities.apply_cursor_brush(cx, cy, aspect);
+            } else if t >= 4.0 && t < 5.8 {
+                show_cursor = 1;
+                let u = (t - 4.0) / 1.8;
+                cx = 0.94 - u * 0.24;
+                cy = 0.22 + u * 0.62;
+                if !clicked[1] && t >= 4.9 {
+                    clicked[1] = true;
+                    click_flag = 1;
+                    wind.trigger_ripple(cx, cy);
+                    entities.apply_click(cx, cy, aspect);
+                }
+                wind.set_cursor(cx, cy);
+                entities.apply_cursor_brush(cx, cy, aspect);
+            } else if t >= 5.8 && t < 7.2 {
+                show_cursor = 1;
+                let u = (t - 5.8) / 1.4;
+                cx = 0.70 - u * 0.065;
+                cy = 0.84 - u * 0.365;
+                if !clicked[2] && t >= 6.4 {
+                    clicked[2] = true;
+                    click_flag = 1;
+                    wind.trigger_ripple(0.635, 0.475);
+                    entities.apply_click(0.635, 0.475, aspect);
+                }
+                wind.set_cursor(cx, cy);
+            } else if t >= 7.2 {
+                show_cursor = 1;
+                let u = (t - 7.2) / 1.8;
+                cx = 0.63 - u * 0.31;
+                cy = 0.47 - u * 0.31;
+                if !clicked[3] && t >= 7.55 {
+                    clicked[3] = true;
+                    click_flag = 1;
+                    wind.trigger_ripple(cx, cy);
+                    entities.apply_click(cx, cy, aspect);
+                }
+                wind.set_cursor(cx, cy);
             }
 
-            let wind_val = wind.update(dt, 1.35);
-            let hour = 18.4 + ((t - 5.0).max(0.0) / 3.5).clamp(0.0, 1.0) * 1.35;
+            let wind_val = wind.update(dt, 1.45);
+            entities.update(dt, t, wind_val, [cx, cy]);
+            let hour = 18.35 + ((t - 5.2).max(0.0) / 3.8).clamp(0.0, 1.0) * 2.15;
             let light = crate::scene::time_of_day::evaluate(hour);
+            let par = wind.parallax_offset(0.18);
+            let instances = entities.build_instances(aspect, par);
 
             let uniform = SceneUniform::from_state(
                 t,
                 wind_val,
-                width as f32 / height as f32,
-                wind.parallax_offset(0.28),
+                aspect,
+                par,
                 tier.quality_level(),
                 distant_ember_enabled,
                 &light,
+                [cx, cy, entities.castle_glow, if show_cursor > 0 { 1.0 } else { 0.0 }],
+                [
+                    entities.shooting_star_origin[0],
+                    entities.shooting_star_origin[1],
+                    entities.shooting_star_t,
+                    if entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
+                ],
                 wind.packed_impulses(),
             );
             queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+            if let Some(ep) = res.entity_pass.as_ref() {
+                queue.write_buffer(&ep.instance_buf, 0, bytemuck::cast_slice(&instances));
+            }
 
             let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("demo-enc"),
@@ -1360,9 +1619,16 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_bind_group(0, &bg, &[]);
+                pass.set_bind_group(0, &res.bg, &[]);
                 pass.set_pipeline(&scene_pipeline);
                 pass.draw(0..3, 0..1);
+                if let Some(ep) = res.entity_pass.as_ref() {
+                    pass.set_pipeline(&ep.pipeline);
+                    pass.set_bind_group(0, &ep.bind_group, &[]);
+                    pass.set_vertex_buffer(0, ep.instance_buf.slice(..));
+                    pass.draw(0..6, 0..instances.len() as u32);
+                }
+                pass.set_bind_group(0, &res.bg, &[]);
                 pass.set_pipeline(&particle_pipeline);
                 pass.draw(0..6, 0..tier.particle_count());
             }
@@ -1391,8 +1657,8 @@ impl Renderer {
 
             let slice = readback.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
             });
             device.poll(wgpu::Maintain::Wait);
             rx.recv()

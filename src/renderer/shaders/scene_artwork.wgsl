@@ -20,6 +20,8 @@ struct SceneUniform {
     mist_color: vec4<f32>,          // xyz=perceptual sRGB color, w=mist_density
     light_and_disc: vec4<f32>,      // xy=light_dir, zw=disc_pos
     astro_and_particles: vec4<f32>, // x=moon, y=star, z=firefly, w=petal
+    cursor_and_state: vec4<f32>,
+    shooting_star: vec4<f32>,
     impulses: array<vec4<f32>, 8>,  // xy=uv, z=strength, w=radius
 };
 

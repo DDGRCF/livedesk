@@ -6,7 +6,7 @@ mod scene;
 
 use config::{AdapterPreference, Config};
 use renderer::{Renderer, SceneUniform};
-use scene::{time_of_day, wind::WindState};
+use scene::{entities::EntityScene, time_of_day, wind::WindState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wgpu::SurfaceError;
@@ -148,6 +148,7 @@ struct App {
     demo_hour: Option<f32>,
     time_speed: f32,
     wind: WindState,
+    entities: EntityScene,
     cursor_norm: (f32, f32),
     win_size: (u32, u32),
     strong_wind: bool,
@@ -180,6 +181,7 @@ impl App {
             demo_hour,
             time_speed,
             wind: WindState::new(),
+            entities: EntityScene::new(),
             cursor_norm: (0.5, 0.5),
             win_size: (1280, 720),
             strong_wind: false,
@@ -202,7 +204,7 @@ impl App {
         let Some(r) = self.renderer.as_ref() else {
             return Duration::from_millis(500);
         };
-        let idle = self.wind.is_idle();
+        let idle = self.wind.is_idle() && !self.entities.is_moving();
         let mut fps = if idle {
             self.cfg.idle_fps.unwrap_or_else(|| r.tier.idle_fps())
         } else {
@@ -342,13 +344,17 @@ impl ApplicationHandler for App {
                 let ny = (position.y as f32 / self.win_size.1.max(1) as f32).clamp(0.0, 1.0);
                 self.cursor_norm = (nx, ny);
                 self.wind.set_cursor(nx, ny);
+                let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
+                self.entities.apply_cursor_brush(nx, ny, aspect);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
                 self.wind.trigger_ripple(self.cursor_norm.0, self.cursor_norm.1);
+                self.entities.apply_click(self.cursor_norm.0, self.cursor_norm.1, aspect);
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
@@ -421,11 +427,15 @@ impl ApplicationHandler for App {
                     if let Some((cx, cy)) = platform::poll_cursor_normalized() {
                         self.cursor_norm = (cx, cy);
                         self.wind.set_cursor(cx, cy);
+                        let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
+                        self.entities.apply_cursor_brush(cx, cy, aspect);
                     }
                 }
 
                 self.sim_time += dt;
                 let wind_val = self.wind.update(dt, self.cfg.wind_strength);
+                self.entities
+                    .update(dt, self.sim_time, wind_val, [self.cursor_norm.0, self.cursor_norm.1]);
                 let hour = self.current_hour(dt);
                 let light = time_of_day::evaluate(hour);
 
@@ -435,17 +445,31 @@ impl ApplicationHandler for App {
                 }
 
                 let render_res = if let Some(r) = self.renderer.as_mut() {
+                    let par = self.wind.parallax_offset(self.cfg.parallax_strength * 0.22);
+                    let instances = self.entities.build_instances(r.aspect(), par);
                     let uniform = SceneUniform::from_state(
                         self.sim_time,
                         wind_val,
                         r.aspect(),
-                        self.wind.parallax_offset(self.cfg.parallax_strength * 0.22),
+                        par,
                         r.tier.quality_level(),
                         self.cfg.distant_mystery_glow,
                         &light,
+                        [
+                            self.cursor_norm.0,
+                            self.cursor_norm.1,
+                            self.entities.castle_glow,
+                            if self.wind.is_idle() { 0.0 } else { 1.0 },
+                        ],
+                        [
+                            self.entities.shooting_star_origin[0],
+                            self.entities.shooting_star_origin[1],
+                            self.entities.shooting_star_t,
+                            if self.entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
+                        ],
                         self.wind.packed_impulses(),
                     );
-                    Some(r.render(&uniform))
+                    Some(r.render(&uniform, &instances))
                 } else {
                     None
                 };
@@ -528,7 +552,7 @@ fn main() {
             720,
             cfg.adapter_preference,
             24,
-            8.5,
+            9.0,
             cfg.distant_mystery_glow,
         ) {
             Ok((info, tier, count)) => {

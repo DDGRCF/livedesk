@@ -12,6 +12,8 @@ struct SceneUniform {
     mist_color: vec4<f32>,
     light_and_disc: vec4<f32>,
     astro_and_particles: vec4<f32>, // x=moon, y=star, z=firefly, w=petal
+    cursor_and_state: vec4<f32>,    // xy=cursor_uv, z=castle_glow, w=pointer_energy
+    shooting_star: vec4<f32>,       // xy=origin, z=progress(0..1), w=active
     impulses: array<vec4<f32>, 8>,
 };
 
@@ -113,6 +115,21 @@ fn vs_main(
         tumble = 0.36 + 0.64 * abs(cos(t * (1.6 + seed_a * 1.7) + seed_b * 9.0));
     }
 
+    let cur = u.cursor_and_state.xy;
+    let cur_energy = u.cursor_and_state.w;
+
+    // Gentle firefly companionship: nearby night fireflies softly drift toward the cursor!
+    if is_firefly && cur_energy > 0.04 {
+        var to_cur = cur - uv;
+        to_cur.x *= aspect;
+        let cd = length(to_cur);
+        let attract = smoothstep(0.42, 0.05, cd) * cur_energy * 0.28;
+        let orbit_ang = t * 1.4 + seed_a * 6.283;
+        let orbit = vec2<f32>(cos(orbit_ang) / aspect, sin(orbit_ang)) * 0.024 * attract;
+        uv += (cur - uv) * attract + orbit;
+        alpha = clamp(alpha + attract * 0.50 * u.astro_and_particles.z, 0.0, 1.0);
+    }
+
     // Mouse breeze impulse deflects nearby petals and fireflies gracefully
     for (var i = 0; i < 8; i++) {
         let imp = u.impulses[i];
@@ -120,9 +137,9 @@ fn vs_main(
             var d = uv - imp.xy;
             d.x *= aspect;
             let dist = length(d);
-            let influence = imp.z * exp(-pow((dist - imp.w * 0.45) / (0.12 + imp.w * 0.25), 2.0));
+            let influence = imp.z * exp(-pow((dist - imp.w * 0.45) / (0.14 + imp.w * 0.28), 2.0));
             if dist > 0.001 {
-                uv += vec2<f32>(d.x / aspect, d.y) / dist * influence * 0.075;
+                uv += vec2<f32>(d.x / aspect, d.y) / dist * influence * 0.095;
             }
         }
     }
