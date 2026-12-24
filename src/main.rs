@@ -1,0 +1,491 @@
+mod block_on;
+mod config;
+mod platform;
+mod renderer;
+mod scene;
+
+use config::{AdapterPreference, Config};
+use renderer::{Renderer, SceneUniform};
+use scene::{time_of_day, wind::WindState};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wgpu::SurfaceError;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+// Zero-dependency, zero-allocation stderr logger.
+struct SimpleLogger;
+static LOGGER: SimpleLogger = SimpleLogger;
+
+impl log::Log for SimpleLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        if metadata.level() > log::max_level() {
+            return false;
+        }
+        // Keep third-party crates (wgpu/naga/winit) quiet unless Warn/Error or RUST_LOG=debug.
+        metadata.level() <= log::Level::Warn
+            || metadata.target().starts_with("livedesk")
+            || log::max_level() == log::LevelFilter::Debug
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{}] {}", record.level(), record.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn init_logger() {
+    let level = match std::env::var("RUST_LOG").as_deref() {
+        Ok("debug") | Ok("DEBUG") => log::LevelFilter::Debug,
+        Ok("warn") | Ok("WARN") => log::LevelFilter::Warn,
+        Ok("error") | Ok("ERROR") => log::LevelFilter::Error,
+        _ => log::LevelFilter::Info,
+    };
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
+}
+
+struct CliArgs {
+    preview_window: bool,
+    hour_override: Option<f32>,
+    time_speed_override: Option<f32>,
+    tier_override: Option<AdapterPreference>,
+}
+
+fn parse_args() -> CliArgs {
+    let mut args = CliArgs {
+        preview_window: !cfg!(windows),
+        hour_override: None,
+        time_speed_override: None,
+        tier_override: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--preview" | "--windowed" => args.preview_window = true,
+            "--hour" => {
+                if let Some(v) = it.next().and_then(|s| s.parse::<f32>().ok()) {
+                    args.hour_override = Some(v.rem_euclid(24.0));
+                }
+            }
+            "--time-speed" => {
+                if let Some(v) = it.next().and_then(|s| s.parse::<f32>().ok()) {
+                    args.time_speed_override = Some(v.max(0.0));
+                }
+            }
+            "--tier" => {
+                if let Some(v) = it.next() {
+                    args.tier_override = match v.to_ascii_lowercase().as_str() {
+                        "auto" | "dgpu" => Some(AdapterPreference::Auto),
+                        "igpu" | "eco" => Some(AdapterPreference::PreferIntegrated),
+                        "cpu" | "software" | "warp" => Some(AdapterPreference::ForceSoftware),
+                        _ => None,
+                    };
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "livedesk 《风起的花坡》轻量互动桌面\n\
+                     用法: livedesk [选项]\n\
+                       --preview              以窗口预览模式运行（不嵌入桌面）\n\
+                       --hour <0..24>         固定预览某个时刻（如 6.5 / 18.5 / 23）\n\
+                       --time-speed <倍速>    时间流逝倍速（如 1440 = 60秒体验完整一天）\n\
+                       --tier <auto|igpu|cpu> 渲染适配器优先级（默认 auto: 独显→核显→软件）\n\
+                     预览按键:\n\
+                       1-5 切换清晨/上午/下午/黄昏/夜晚 | 0/R 跟随系统时间 | T 快进一天\n\
+                       Space 暂停/继续 | F 切换微风强度 | M 远方神秘微光 | Esc/Q 退出"
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    args
+}
+
+struct App {
+    cfg: Config,
+    cli: CliArgs,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    wallpaper_mode: bool,
+
+    start_instant: Instant,
+    last_frame: Instant,
+    last_status_check: Instant,
+    last_title_update: Instant,
+    fullscreen_paused: bool,
+    on_battery: bool,
+    user_paused: bool,
+
+    sim_time: f32,
+    demo_hour: Option<f32>,
+    time_speed: f32,
+    wind: WindState,
+    cursor_norm: (f32, f32),
+    win_size: (u32, u32),
+    strong_wind: bool,
+}
+
+impl App {
+    fn new(mut cfg: Config, cli: CliArgs) -> Self {
+        if let Some(pref) = cli.tier_override {
+            cfg.adapter_preference = pref;
+        }
+        let demo_hour = cli.hour_override.or(cfg.fixed_hour);
+        let time_speed = cli.time_speed_override.unwrap_or(cfg.time_speed);
+        let now = Instant::now();
+
+        Self {
+            cfg,
+            cli,
+            window: None,
+            renderer: None,
+            wallpaper_mode: false,
+            start_instant: now,
+            last_frame: now,
+            last_status_check: now - Duration::from_secs(5),
+            last_title_update: now - Duration::from_secs(5),
+            fullscreen_paused: false,
+            on_battery: false,
+            user_paused: false,
+            sim_time: 0.0,
+            demo_hour,
+            time_speed,
+            wind: WindState::new(),
+            cursor_norm: (0.5, 0.5),
+            win_size: (1280, 720),
+            strong_wind: false,
+        }
+    }
+
+    fn current_hour(&mut self, dt: f32) -> f32 {
+        if let Some(h) = self.demo_hour.as_mut() {
+            if self.time_speed > 1.5 {
+                *h = (*h + dt * self.time_speed / 3600.0).rem_euclid(24.0);
+            }
+            *h
+        } else {
+            time_of_day::current_local_hour()
+        }
+    }
+
+    fn target_frame_interval(&self) -> Duration {
+        let Some(r) = self.renderer.as_ref() else {
+            return Duration::from_millis(500);
+        };
+        let idle = self.wind.is_idle();
+        let mut fps = if idle {
+            self.cfg.idle_fps.unwrap_or_else(|| r.tier.idle_fps())
+        } else {
+            self.cfg.max_fps.unwrap_or_else(|| r.tier.active_fps())
+        };
+        if self.cfg.battery_saver && self.on_battery {
+            fps = ((fps as f32) * 0.7).max(6.0) as u32;
+        }
+        fps = fps.max(4);
+        Duration::from_secs_f64(1.0 / fps as f64)
+    }
+
+    fn update_title(&mut self, hour: f32, period: &str) {
+        if self.wallpaper_mode {
+            return;
+        }
+        let Some(win) = self.window.as_ref() else {
+            return;
+        };
+        let Some(r) = self.renderer.as_ref() else {
+            return;
+        };
+        let hh = hour.floor() as u32;
+        let mm = ((hour - hour.floor()) * 60.0).floor() as u32;
+        let mode = if self.demo_hour.is_some() {
+            if self.time_speed > 1.5 {
+                "快进"
+            } else {
+                "预览"
+            }
+        } else {
+            "实时"
+        };
+        win.set_title(&format!(
+            "《风起的花坡》· {period} {hh:02}:{mm:02} ({mode}) | {} [{}]",
+            r.tier.label(),
+            r.adapter_info.name
+        ));
+    }
+
+    fn handle_fallback_reinit(&mut self) {
+        let Some(win) = self.window.clone() else {
+            return;
+        };
+        log::warn!("渲染表面/设备异常，尝试降级重建到下一级适配器...");
+        let next_pref = match self.cfg.adapter_preference {
+            AdapterPreference::Auto => AdapterPreference::PreferIntegrated,
+            AdapterPreference::PreferIntegrated => AdapterPreference::ForceSoftware,
+            AdapterPreference::ForceSoftware => AdapterPreference::ForceSoftware,
+        };
+        self.cfg.adapter_preference = next_pref;
+        match Renderer::new(win, next_pref) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => log::error!("降级重建失败: {e}"),
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attrs = Window::default_attributes()
+            .with_title("《风起的花坡》")
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_decorations(self.cli.preview_window);
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                log::error!("创建窗口失败: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        if !self.cli.preview_window {
+            self.wallpaper_mode = platform::attach_as_wallpaper(&window);
+            if self.wallpaper_mode {
+                log::info!("已成功嵌入 Windows 桌面 WorkerW 层");
+            }
+        }
+
+        let size = window.inner_size();
+        self.win_size = (size.width.max(1), size.height.max(1));
+
+        match Renderer::new(window.clone(), self.cfg.adapter_preference) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.window = Some(window);
+                let _ = self.start_instant;
+                let h = if let Some(dh) = self.demo_hour {
+                    dh
+                } else {
+                    time_of_day::current_local_hour()
+                };
+                self.update_title(h, time_of_day::period_name(h));
+                log::info!(
+                    "启动完成 | 模式={} | 低开销按需降帧已启用",
+                    if self.wallpaper_mode {
+                        "桌面壁纸"
+                    } else {
+                        "窗口预览"
+                    }
+                );
+            }
+            Err(e) => {
+                log::error!("渲染器初始化失败: {e}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                self.win_size = (size.width.max(1), size.height.max(1));
+                if let Some(r) = self.renderer.as_mut() {
+                    r.resize(self.win_size.0, self.win_size.1);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let nx = (position.x as f32 / self.win_size.0.max(1) as f32).clamp(0.0, 1.0);
+                let ny = (position.y as f32 / self.win_size.1.max(1) as f32).clamp(0.0, 1.0);
+                self.cursor_norm = (nx, ny);
+                self.wind.set_cursor(nx, ny);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.wind.trigger_ripple(self.cursor_norm.0, self.cursor_norm.1);
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match code {
+                        KeyCode::Escape | KeyCode::KeyQ => event_loop.exit(),
+                        KeyCode::Digit1 => {
+                            self.demo_hour = Some(6.5);
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::Digit2 => {
+                            self.demo_hour = Some(9.75);
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::Digit3 => {
+                            self.demo_hour = Some(14.75);
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::Digit4 => {
+                            self.demo_hour = Some(18.5);
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::Digit5 => {
+                            self.demo_hour = Some(23.0);
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::Digit0 | KeyCode::KeyR => {
+                            self.demo_hour = None;
+                            self.time_speed = 1.0;
+                        }
+                        KeyCode::KeyT => {
+                            if self.time_speed > 1.5 {
+                                self.time_speed = 1.0;
+                            } else {
+                                if self.demo_hour.is_none() {
+                                    self.demo_hour = Some(time_of_day::current_local_hour());
+                                }
+                                self.time_speed = 1440.0; // 1 full day per minute
+                            }
+                        }
+                        KeyCode::Space => {
+                            self.user_paused = !self.user_paused;
+                        }
+                        KeyCode::KeyF => {
+                            self.strong_wind = !self.strong_wind;
+                            let mult = if self.strong_wind { 1.8 } else { 1.0 };
+                            self.cfg.wind_strength = mult;
+                            self.wind.trigger_ripple(0.15, 0.72);
+                        }
+                        KeyCode::KeyM => {
+                            self.cfg.distant_mystery_glow = !self.cfg.distant_mystery_glow;
+                        }
+                        _ => {}
+                    }
+                    self.last_title_update = Instant::now() - Duration::from_secs(5);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.12);
+                self.last_frame = now;
+
+                if self.user_paused || self.fullscreen_paused {
+                    return;
+                }
+
+                // Poll cursor directly on Windows wallpaper mode (no global hook overhead).
+                if self.wallpaper_mode {
+                    if let Some((cx, cy)) = platform::poll_cursor_normalized() {
+                        self.cursor_norm = (cx, cy);
+                        self.wind.set_cursor(cx, cy);
+                    }
+                }
+
+                self.sim_time += dt;
+                let wind_val = self.wind.update(dt, self.cfg.wind_strength);
+                let hour = self.current_hour(dt);
+                let light = time_of_day::evaluate(hour);
+
+                if now - self.last_title_update >= Duration::from_millis(500) {
+                    self.last_title_update = now;
+                    self.update_title(light.hour, light.period_name);
+                }
+
+                let render_res = if let Some(r) = self.renderer.as_mut() {
+                    let uniform = SceneUniform::from_state(
+                        self.sim_time,
+                        wind_val,
+                        r.aspect(),
+                        self.wind.parallax_offset(self.cfg.parallax_strength * 0.22),
+                        r.tier.quality_level(),
+                        self.cfg.distant_mystery_glow,
+                        &light,
+                        self.wind.packed_impulses(),
+                    );
+                    Some(r.render(&uniform))
+                } else {
+                    None
+                };
+
+                if let Some(Err(err)) = render_res {
+                    match err {
+                        SurfaceError::Lost | SurfaceError::Outdated => {
+                            if let Some(r) = self.renderer.as_mut() {
+                                r.resize(self.win_size.0, self.win_size.1);
+                            }
+                        }
+                        SurfaceError::OutOfMemory => {
+                            self.handle_fallback_reinit();
+                        }
+                        SurfaceError::Timeout => {}
+                        SurfaceError::Other => {
+                            self.handle_fallback_reinit();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+
+        // Low-frequency system state check (once every 1.5s, near-zero CPU).
+        if now - self.last_status_check >= Duration::from_millis(1500) {
+            self.last_status_check = now;
+            if self.cfg.pause_on_fullscreen && self.wallpaper_mode {
+                self.fullscreen_paused = platform::should_pause_for_fullscreen();
+            } else {
+                self.fullscreen_paused = false;
+            }
+            self.on_battery = platform::is_on_battery();
+        }
+
+        if self.user_paused || self.fullscreen_paused {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(500)));
+            return;
+        }
+
+        let interval = self.target_frame_interval();
+        let next = self.last_frame + interval;
+        if now >= next {
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval));
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
+    }
+}
+
+fn main() {
+    init_logger();
+    let cfg = Config::load();
+    let cli = parse_args();
+
+    let event_loop = match EventLoop::new() {
+        Ok(el) => el,
+        Err(e) => {
+            log::error!("初始化事件循环失败: {e}");
+            return;
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let mut app = App::new(cfg, cli);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        log::error!("运行事件循环出错: {e}");
+    }
+}
