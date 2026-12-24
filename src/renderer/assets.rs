@@ -20,6 +20,10 @@ pub struct LoadedScene {
     /// Optional 5-layer RGBA8 texture array for independent botanical entities.
     pub sprite_size: u32,
     pub sprite_layers_rgba: Option<Vec<u8>>,
+    /// Optional 2-layer RGBA8 cinema VFX atmospheric cards (`cloud_bank.png`, `valley_mist.png`).
+    pub atmo_width: u32,
+    pub atmo_height: u32,
+    pub atmo_layers_rgba: Option<Vec<u8>>,
 }
 
 const ENTITY_FILES: [&str; SPRITE_COUNT] = [
@@ -104,6 +108,25 @@ fn load_sprite_array(root: &Path, sprite_size: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn load_atmo_array(root: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let files = ["entities/cloud_bank.png", "entities/valley_mist.png"];
+    let mut out = Vec::with_capacity((w * h * 4) as usize * 2);
+    for rel in files {
+        let p = root.join(rel);
+        if !p.is_file() {
+            return None;
+        }
+        let img = image::open(&p).ok()?;
+        let rgba = if img.width() == w && img.height() == h {
+            img.to_rgba8()
+        } else {
+            img.resize_exact(w, h, FilterType::Triangle).to_rgba8()
+        };
+        out.extend_from_slice(&rgba.into_raw());
+    }
+    Some(out)
+}
+
 fn load_from_paths(
     root: &Path,
     path: &Path,
@@ -166,6 +189,12 @@ fn load_from_paths(
     let blurred = box_blur_mask(&mask, mask_w as usize, mask_h as usize, 2);
 
     let sprite_layers_rgba = load_sprite_array(root, sprite_size);
+    let (atmo_width, atmo_height) = if max_width <= 1280 {
+        (512u32, 288u32)
+    } else {
+        (768u32, 432u32)
+    };
+    let atmo_layers_rgba = load_atmo_array(root, atmo_width, atmo_height);
 
     Ok(LoadedScene {
         width,
@@ -177,6 +206,9 @@ fn load_from_paths(
         source_path: path.to_path_buf(),
         sprite_size,
         sprite_layers_rgba,
+        atmo_width,
+        atmo_height,
+        atmo_layers_rgba,
     })
 }
 

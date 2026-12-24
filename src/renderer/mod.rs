@@ -176,6 +176,11 @@ impl SceneUniform {
     }
 }
 
+struct AtmoPass {
+    pipeline: RenderPipeline,
+    bind_group: BindGroup,
+}
+
 struct DistantPass {
     pipeline: RenderPipeline,
     instance_buf: Buffer,
@@ -195,6 +200,7 @@ pub struct Renderer {
     device: Device,
     queue: Queue,
     scene_pipeline: RenderPipeline,
+    atmo_pass: Option<AtmoPass>,
     distant_pass: DistantPass,
     entity_pass: Option<EntityPass>,
     particle_pipeline: RenderPipeline,
@@ -297,6 +303,7 @@ struct SceneResources {
     bgl: BindGroupLayout,
     bg: BindGroup,
     bg_shader_src: &'static str,
+    atmo_pass: Option<AtmoPass>,
     entity_pass: Option<EntityPass>,
 }
 
@@ -782,11 +789,142 @@ fn build_scene_resources(
             ],
         });
 
+        // Build optional 2-layer cinema VFX atmospheric cards pass (clouds + silky alpine mist!)
+        let atmo_pass = scene.atmo_layers_rgba.as_ref().map(|layers| {
+            let aw = scene.atmo_width;
+            let ah = scene.atmo_height;
+            let atmo_tex = device.create_texture(&TextureDescriptor {
+                label: Some("vfx-atmo-array"),
+                size: Extent3d {
+                    width: aw,
+                    height: ah,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8UnormSrgb,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atmo_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                layers,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(aw * 4),
+                    rows_per_image: Some(ah),
+                },
+                Extent3d {
+                    width: aw,
+                    height: ah,
+                    depth_or_array_layers: 2,
+                },
+            );
+            let atmo_view = atmo_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let a_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some("atmo-bgl"),
+                entries: &[
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX_FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let a_bg = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("atmo-bg"),
+                layout: &a_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&atmo_view),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(&clamp_samp),
+                    },
+                ],
+            });
+            let a_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("atmo-layout"),
+                bind_group_layouts: &[&a_bgl],
+                push_constant_ranges: &[],
+            });
+            let a_shader = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("atmo-cards-wgsl"),
+                source: ShaderSource::Wgsl(include_str!("shaders/atmo_cards.wgsl").into()),
+            });
+            let a_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("atmo-pipeline"),
+                layout: Some(&a_layout),
+                vertex: VertexState {
+                    module: &a_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &a_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            AtmoPass {
+                pipeline: a_pipeline,
+                bind_group: a_bg,
+            }
+        });
+
         // `scene` (all CPU RGBA buffers) dropped immediately here!
         return SceneResources {
             bgl,
             bg,
             bg_shader_src,
+            atmo_pass,
             entity_pass,
         };
     }
@@ -844,6 +982,7 @@ fn build_scene_resources(
         bgl,
         bg,
         bg_shader_src: include_str!("shaders/scene.wgsl"),
+        atmo_pass: None,
         entity_pass: None,
     }
 }
@@ -1134,6 +1273,7 @@ impl Renderer {
             device,
             queue,
             scene_pipeline,
+            atmo_pass: res.atmo_pass,
             distant_pass,
             entity_pass: res.entity_pass,
             particle_pipeline,
@@ -1220,7 +1360,14 @@ impl Renderer {
             pass.set_pipeline(&self.scene_pipeline);
             pass.draw(0..3, 0..1);
 
+            if let Some(ap) = self.atmo_pass.as_ref() {
+                pass.set_pipeline(&ap.pipeline);
+                pass.set_bind_group(0, &ap.bind_group, &[]);
+                pass.draw(0..6, 0..10);
+            }
+
             if draw_distant > 0 {
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.distant_pass.pipeline);
                 pass.set_vertex_buffer(0, self.distant_pass.instance_buf.slice(..));
                 pass.draw(0..6, 0..draw_distant);
@@ -1403,6 +1550,11 @@ impl Renderer {
             pass.set_bind_group(0, &res.bg, &[]);
             pass.set_pipeline(&scene_pipeline);
             pass.draw(0..3, 0..1);
+            if let Some(ap) = res.atmo_pass.as_ref() {
+                pass.set_pipeline(&ap.pipeline);
+                pass.set_bind_group(0, &ap.bind_group, &[]);
+                pass.draw(0..6, 0..10);
+            }
             if let Some(ep) = res.entity_pass.as_ref() {
                 pass.set_pipeline(&ep.pipeline);
                 pass.set_bind_group(0, &ep.bind_group, &[]);
@@ -1758,7 +1910,13 @@ impl Renderer {
                 pass.set_bind_group(0, &res.bg, &[]);
                 pass.set_pipeline(&scene_pipeline);
                 pass.draw(0..3, 0..1);
+                if let Some(ap) = res.atmo_pass.as_ref() {
+                    pass.set_pipeline(&ap.pipeline);
+                    pass.set_bind_group(0, &ap.bind_group, &[]);
+                    pass.draw(0..6, 0..10);
+                }
                 if !dist_insts.is_empty() {
+                    pass.set_bind_group(0, &res.bg, &[]);
                     pass.set_pipeline(&distant_pass.pipeline);
                     pass.set_vertex_buffer(0, distant_pass.instance_buf.slice(..));
                     pass.draw(0..6, 0..dist_insts.len() as u32);
