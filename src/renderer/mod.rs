@@ -6,6 +6,8 @@
 //!
 //! Includes automatic runtime fallback blacklist if device creation fails or hits DeviceLost.
 
+mod assets;
+
 use crate::block_on::block_on;
 use crate::config::AdapterPreference;
 use crate::scene::time_of_day::LightingParams;
@@ -276,6 +278,275 @@ fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
     data
 }
 
+/// Upload noise LUT + optional painted scene & auto-computed control mask.
+/// All CPU pixel buffers are immediately dropped after `queue.write_texture`.
+fn build_scene_resources(
+    device: &Device,
+    queue: &Queue,
+    uniform_buf: &Buffer,
+    loaded_scene: Option<assets::LoadedScene>,
+) -> (wgpu::BindGroupLayout, BindGroup, &'static str, bool) {
+    let lut_size = 256u32;
+    let noise_tex = device.create_texture(&TextureDescriptor {
+        label: Some("mist-noise-lut"),
+        size: Extent3d {
+            width: lut_size,
+            height: lut_size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::R8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    {
+        let lut_bytes = generate_tileable_noise_lut(lut_size);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &noise_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &lut_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(lut_size),
+                rows_per_image: Some(lut_size),
+            },
+            Extent3d {
+                width: lut_size,
+                height: lut_size,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let noise_samp = device.create_sampler(&SamplerDescriptor {
+        label: Some("shared-linear-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: FilterMode::Nearest,
+        ..Default::default()
+    });
+
+    if let Some(scene) = loaded_scene {
+        log::info!(
+            "原画尺寸 {}x{} | 控制遮罩 {}x{} | 路径={}",
+            scene.width,
+            scene.height,
+            scene.mask_width,
+            scene.mask_height,
+            scene.source_path.display()
+        );
+        let scene_tex = device.create_texture(&TextureDescriptor {
+            label: Some("scene-artwork-srgb"),
+            size: Extent3d {
+                width: scene.width,
+                height: scene.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &scene_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &scene.rgba_srgb,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(scene.width * 4),
+                rows_per_image: Some(scene.height),
+            },
+            Extent3d {
+                width: scene.width,
+                height: scene.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let mask_tex = device.create_texture(&TextureDescriptor {
+            label: Some("scene-fx-mask"),
+            size: Extent3d {
+                width: scene.mask_width,
+                height: scene.mask_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &mask_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &scene.mask_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(scene.mask_width * 4),
+                rows_per_image: Some(scene.mask_height),
+            },
+            Extent3d {
+                width: scene.mask_width,
+                height: scene.mask_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        // `scene` (CPU RGBA buffers) dropped immediately at end of this block!
+        let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("artwork-bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("artwork-bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&noise_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&noise_samp),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&scene_view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(&mask_view),
+                },
+            ],
+        });
+        return (bgl, bg, include_str!("shaders/scene_artwork.wgsl"), true);
+    }
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("scene-bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bg = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("scene-bg"),
+        layout: &bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(&noise_view),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(&noise_samp),
+            },
+        ],
+    });
+    (bgl, bg, include_str!("shaders/scene.wgsl"), false)
+}
+
 impl Renderer {
     pub fn new(window: Arc<Window>, pref: AdapterPreference) -> Result<Self, String> {
         let size = window.inner_size();
@@ -452,58 +723,6 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        // Build compact 256×256 tileable noise LUT and immediately drop CPU bytes.
-        let lut_size = 256u32;
-        let noise_tex = device.create_texture(&TextureDescriptor {
-            label: Some("mist-noise-lut"),
-            size: Extent3d {
-                width: lut_size,
-                height: lut_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::R8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        {
-            let lut_bytes = generate_tileable_noise_lut(lut_size);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &noise_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &lut_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(lut_size),
-                    rows_per_image: Some(lut_size),
-                },
-                Extent3d {
-                    width: lut_size,
-                    height: lut_size,
-                    depth_or_array_layers: 1,
-                },
-            );
-            // `lut_bytes` dropped here immediately!
-        }
-
-        let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let noise_samp = device.create_sampler(&SamplerDescriptor {
-            label: Some("mist-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            ..Default::default()
-        });
-
         let uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("scene-uniform"),
             size: std::mem::size_of::<SceneUniform>() as u64,
@@ -511,66 +730,24 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("scene-bgl"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("scene-bg"),
-            layout: &bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&noise_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(&noise_samp),
-                },
-            ],
-        });
+        let loaded_scene = assets::load_scene_for_tier(tier);
+        let (scene_bgl, bind_group, scene_shader_src, using_artwork) =
+            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
+        if using_artwork {
+            log::info!("已加载精细概念原画资源并启用 2.5D 实时重光照管线");
+        } else {
+            log::info!("未发现外部原画资源，使用内置程序化占位场景");
+        }
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("livedesk-layout"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&scene_bgl],
             push_constant_ranges: &[],
         });
 
         let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("scene-wgsl"),
-            source: ShaderSource::Wgsl(include_str!("shaders/scene.wgsl").into()),
+            source: ShaderSource::Wgsl(scene_shader_src.into()),
         });
         let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("particles-wgsl"),
@@ -764,54 +941,6 @@ impl Renderer {
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let lut_size = 256u32;
-        let noise_tex = device.create_texture(&TextureDescriptor {
-            label: Some("mist-noise-lut"),
-            size: Extent3d {
-                width: lut_size,
-                height: lut_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::R8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        {
-            let lut_bytes = generate_tileable_noise_lut(lut_size);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &noise_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &lut_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(lut_size),
-                    rows_per_image: Some(lut_size),
-                },
-                Extent3d {
-                    width: lut_size,
-                    height: lut_size,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let noise_samp = device.create_sampler(&SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            ..Default::default()
-        });
-
         let light = crate::scene::time_of_day::evaluate(hour);
         let uniform = SceneUniform::from_state(
             2.4,
@@ -831,55 +960,9 @@ impl Renderer {
         });
         queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
 
-        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("snap-bgl"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("snap-bg"),
-            layout: &bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&noise_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(&noise_samp),
-                },
-            ],
-        });
+        let loaded_scene = assets::load_scene_for_tier(tier);
+        let (bgl, bg, scene_shader_src, _) =
+            build_scene_resources(&device, &queue, &uniform_buf, loaded_scene);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("snap-layout"),
             bind_group_layouts: &[&bgl],
@@ -887,7 +970,7 @@ impl Renderer {
         });
         let scene_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("scene-wgsl"),
-            source: ShaderSource::Wgsl(include_str!("shaders/scene.wgsl").into()),
+            source: ShaderSource::Wgsl(scene_shader_src.into()),
         });
         let particle_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("particles-wgsl"),

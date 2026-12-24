@@ -1,4 +1,4 @@
-// Stateless GPU-Instanced Particles: Flower Petals (day/dusk) + Fireflies (dusk/night)
+// Stateless GPU-Instanced Particles: Sculpted Tumbling Petals + Silky-Round Fireflies
 // Zero CPU particle loop per frame — single `draw(0..6, 0..N)` call!
 
 struct SceneUniform {
@@ -22,7 +22,8 @@ struct VsOut {
     @location(0) local: vec2<f32>,
     @location(1) color: vec3<f32>,
     @location(2) alpha: f32,
-    @location(3) kind: f32, // 0.0 = petal, 1.0 = firefly
+    @location(3) kind: f32,  // 0.0 = petal, 1.0 = firefly
+    @location(4) phase: f32, // tumble/flicker variation
 };
 
 fn hash11(p: f32) -> f32 {
@@ -31,16 +32,16 @@ fn hash11(p: f32) -> f32 {
 
 fn petal_color(id: f32) -> vec3<f32> {
     let t = fract(id * 9.17);
-    if t < 0.24 {
-        return vec3<f32>(0.98, 0.95, 0.89); // 奶油白
-    } else if t < 0.48 {
-        return vec3<f32>(0.96, 0.74, 0.80); // 柔粉
-    } else if t < 0.68 {
-        return vec3<f32>(0.88, 0.48, 0.58); // 玫瑰
+    if t < 0.25 {
+        return vec3<f32>(0.98, 0.94, 0.87); // 奶油白
+    } else if t < 0.49 {
+        return vec3<f32>(0.96, 0.72, 0.78); // 柔粉
+    } else if t < 0.69 {
+        return vec3<f32>(0.85, 0.44, 0.54); // 玫瑰
     } else if t < 0.85 {
-        return vec3<f32>(0.82, 0.74, 0.95); // 薰衣草紫
+        return vec3<f32>(0.80, 0.72, 0.94); // 薰衣草紫
     }
-    return vec3<f32>(0.97, 0.90, 0.58); // 鹅黄
+    return vec3<f32>(0.97, 0.89, 0.56); // 鹅黄
 }
 
 @vertex
@@ -67,36 +68,46 @@ fn vs_main(
     let aspect = u.time_and_wind.z;
     let px = u.parallax_and_cfg.xy;
 
-    // Last ~35% of instances act as fireflies at dusk/night
-    let is_firefly = (iid % 3u) == 0u;
+    // ~38% of instances become glowing warm fireflies at dusk & night
+    let is_firefly = (iid % 8u) < 3u;
     var uv: vec2<f32>;
     var size: f32;
     var col: vec3<f32>;
     var alpha: f32;
     var rot: f32;
+    var tumble = 1.0;
 
     if is_firefly {
-        let base_x = fract(seed_a + sin(t * (0.14 + seed_c * 0.12) + seed_b * 6.28) * 0.08 + t * 0.008 * (seed_c - 0.5));
-        let base_y = 0.42 + seed_b * 0.50 + cos(t * (0.28 + seed_a * 0.22) + seed_c * 6.28) * 0.04;
-        uv = vec2<f32>(base_x, base_y) + px * (0.12 + seed_c * 0.22);
-        let pulse = pow(max(sin(t * (1.2 + seed_a * 1.9) + seed_b * 18.0) * 0.5 + 0.5, 0.0), 2.5);
-        size = 0.014 + seed_c * 0.016;
-        col = mix(vec3<f32>(1.0, 0.80, 0.36), vec3<f32>(0.84, 0.96, 0.52), seed_a * 0.35);
-        alpha = u.astro_and_particles.z * pulse * (0.45 + seed_c * 0.55);
+        let base_x = fract(
+            seed_a * 0.94 + 0.03
+            + sin(t * (0.14 + seed_c * 0.14) + seed_b * 6.283) * 0.055
+            + t * 0.006 * (seed_c - 0.5)
+        );
+        // Hover organically over the hillside and flanking flowers
+        let base_y = 0.42 + seed_b * 0.52 + cos(t * (0.26 + seed_a * 0.22) + seed_c * 6.283) * 0.035;
+        uv = vec2<f32>(base_x, base_y) + px * (0.14 + seed_c * 0.26);
+        let pulse = pow(max(sin(t * (1.1 + seed_a * 1.8) + seed_b * 18.0) * 0.5 + 0.5, 0.0), 2.4);
+        size = 0.015 + seed_c * 0.019;
+        col = mix(vec3<f32>(1.0, 0.78, 0.34), vec3<f32>(0.86, 0.96, 0.54), seed_a * 0.30);
+        alpha = u.astro_and_particles.z * pulse * (0.38 + seed_c * 0.58);
         rot = 0.0;
     } else {
-        // Gently drifting curved petals swept across the hill by the breeze
-        let fall_speed = 0.036 + seed_b * 0.040;
-        let drift_speed = (0.045 + seed_a * 0.045) * (0.55 + wind * 0.72);
-        let x = fract(seed_a + t * drift_speed + sin(t * (0.9 + seed_c) + seed_b * 12.0) * 0.028);
+        // Fewer, larger, more graceful drifting flower petals swept gently diagonally by wind
+        let fall_speed = 0.030 + seed_b * 0.034;
+        let drift_speed = (0.042 + seed_a * 0.042) * (0.55 + wind * 0.78);
+        let x = fract(seed_a + t * drift_speed + sin(t * (0.85 + seed_c * 0.9) + seed_b * 12.0) * 0.024);
         let y = fract(seed_b + t * fall_speed);
-        uv = vec2<f32>(x, y) + px * (0.15 + seed_c * 0.24);
-        size = 0.009 + seed_c * 0.013;
-        col = petal_color(seed_a + seed_b) * (u.ambient_color.rgb * 0.95 + u.sun_color.rgb * 0.75);
-        // Fade softly near screen wrap edges
-        let edge_fade = smoothstep(0.0, 0.08, y) * (1.0 - smoothstep(0.90, 1.0, y));
-        alpha = u.astro_and_particles.w * edge_fade * (0.55 + seed_c * 0.42);
-        rot = t * (1.4 + seed_c * 2.2) + seed_a * 6.283;
+        uv = vec2<f32>(x, y) + px * (0.18 + seed_c * 0.28);
+        size = 0.0085 + seed_c * 0.0125;
+        let lit = clamp(u.ambient_color.rgb * 0.9 + u.sun_color.rgb * 0.85, vec3<f32>(0.25), vec3<f32>(1.2));
+        col = petal_color(seed_a + seed_b) * lit;
+        let edge_fade = smoothstep(0.0, 0.10, y) * (1.0 - smoothstep(0.88, 1.0, y))
+            * smoothstep(0.0, 0.06, x) * (1.0 - smoothstep(0.94, 1.0, x));
+        // Keep petal density restrained and poetic (skip ~35% on dense tiers)
+        let keep = select(1.0, 0.0, seed_c < 0.22);
+        alpha = u.astro_and_particles.w * edge_fade * keep * (0.48 + seed_c * 0.42);
+        rot = t * (1.2 + seed_c * 1.9) + seed_a * 6.283;
+        tumble = 0.42 + 0.58 * abs(cos(t * (1.6 + seed_a * 1.7) + seed_b * 9.0));
     }
 
     // Mouse breeze impulse deflects nearby petals and fireflies gracefully
@@ -108,14 +119,15 @@ fn vs_main(
             let dist = length(d);
             let influence = imp.z * exp(-pow((dist - imp.w * 0.45) / (0.12 + imp.w * 0.25), 2.0));
             if dist > 0.001 {
-                uv += vec2<f32>(d.x / aspect, d.y) / dist * influence * 0.065;
+                uv += vec2<f32>(d.x / aspect, d.y) / dist * influence * 0.075;
             }
         }
     }
 
     let c = cos(rot);
     let s = sin(rot);
-    let rotated = vec2<f32>(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    let squeezed = vec2<f32>(corner.x * tumble, corner.y);
+    let rotated = vec2<f32>(squeezed.x * c - squeezed.y * s, squeezed.x * s + squeezed.y * c);
     let offset = vec2<f32>(rotated.x / aspect, rotated.y) * size;
     let final_uv = uv + offset;
 
@@ -125,6 +137,7 @@ fn vs_main(
     out.color = col;
     out.alpha = alpha;
     out.kind = select(0.0, 1.0, is_firefly);
+    out.phase = seed_a;
     return out;
 }
 
@@ -134,26 +147,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Convert perceptual particle tint to linear to match sRGB render target.
+    // Convert perceptual color to linear space for the sRGB render target.
     let lin_col = pow(clamp(in.color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+
     if in.kind > 0.5 {
-        // Soft glowing firefly orb with warm bright core
+        // Silky-round firefly orb: radial window guarantees ZERO square quad clipping!
         let d = length(in.local);
-        let core = exp(-d * d * 9.5);
-        let halo = exp(-d * d * 2.6) * 0.48;
-        let a = (core + halo) * in.alpha;
-        if a <= 0.003 {
+        let radial_cut = 1.0 - smoothstep(0.55, 1.0, d);
+        if radial_cut <= 0.001 {
             discard;
         }
-        return vec4<f32>(lin_col * (0.95 + core * 1.4), a);
+        let core = exp(-d * d * 14.0);
+        let halo = exp(-d * d * 3.8) * 0.52;
+        let a = (core + halo) * radial_cut * in.alpha;
+        return vec4<f32>(lin_col * (1.0 + core * 1.9), a);
     }
 
-    // Softly sculpted elliptical flower petal
-    let p = vec2<f32>(in.local.x * 0.95, in.local.y * 1.48);
-    let d = length(p);
-    let shape = 1.0 - smoothstep(0.68, 1.0, d);
+    // Sculpted asymmetric curved rose/peony petal silhouette with gentle tip taper & vein shading
+    var p = in.local;
+    let taper = mix(0.62, 1.15, clamp((p.y + 1.0) * 0.5, 0.0, 1.0));
+    p.x /= max(taper, 0.25);
+    p.x += sin(p.y * 2.4 + in.phase * 6.28) * 0.14; // delicate organic curl
+    let d = length(vec2<f32>(p.x * 1.25, p.y * 1.08));
+    let shape = 1.0 - smoothstep(0.62, 0.96, d);
     if shape <= 0.005 {
         discard;
     }
-    return vec4<f32>(lin_col, shape * in.alpha);
+    let sheen = 0.78 + 0.30 * smoothstep(-0.6, 0.8, p.y - p.x * 0.4);
+    return vec4<f32>(lin_col * sheen, shape * in.alpha);
 }
