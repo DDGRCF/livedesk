@@ -96,6 +96,11 @@ impl Default for EntityScene {
 impl EntityScene {
     pub fn new() -> Self {
         let mut entities = vec![
+            // === Layer 0: Low grounded meadow wildflowers extending softly toward center (never floating!) ===
+            e(SpriteKind::PoppyBluebell, [0.43, 1.11], 0.21, [0.5, 0.95], 0.08, false, 0.32, 0.11, 14.0, 3.8, 0.65, 1.1, 0.01),
+            e(SpriteKind::PoppyBluebell, [0.57, 1.12], 0.19, [0.5, 0.95], -0.09, true, 0.33, 0.10, 14.5, 3.8, 0.68, 3.5, 0.02),
+            e(SpriteKind::FernFrond, [0.50, 1.14], 0.24, [0.5, 0.94], 0.04, false, 0.29, 0.12, 13.0, 4.0, 0.58, 2.3, -0.02),
+
             // === Layer 1: Back-flanking deep ferns & wildmeadow tufts (asymmetric & natural!) ===
             e(SpriteKind::FernFrond, [0.15, 1.05], 0.48, [0.5, 0.94], 0.24, false, 0.30, 0.17, 19.0, 4.2, 0.88, 0.3, -0.05),
             e(SpriteKind::FernFrond, [0.87, 1.06], 0.42, [0.5, 0.94], -0.26, true, 0.34, 0.16, 18.0, 4.1, 0.84, 1.7, -0.04),
@@ -164,11 +169,11 @@ impl EntityScene {
                 let falloff = (1.0 - dist / rad).powi(2);
                 let is_hanging = matches!(ent.kind, SpriteKind::HangingVine);
                 let torque_sign = if is_hanging { -1.0 } else { 1.0 };
-                // Apply real angular impulse around stem/root pivot + soft lateral push!
-                ent.ang_vel += vx * torque_sign * 42.0 * falloff;
-                ent.push_vel[0] += vx * 5.2 * falloff;
-                ent.push_vel[1] += vy * 2.6 * falloff;
-                ent.shimmer = (ent.shimmer + falloff * 0.95).min(1.0);
+                // Apply gentle angular impulse around stem/root pivot + soft lateral push!
+                ent.ang_vel += vx * torque_sign * 22.0 * falloff;
+                ent.push_vel[0] += vx * 2.8 * falloff;
+                ent.push_vel[1] += vy * 1.4 * falloff;
+                ent.shimmer = (ent.shimmer + falloff * 0.85).min(1.0);
             }
         }
     }
@@ -197,10 +202,10 @@ impl EntityScene {
                 let dir_y = dy / dist;
                 let is_hanging = matches!(ent.kind, SpriteKind::HangingVine);
                 let torque_sign = if is_hanging { -1.0 } else { 1.0 };
-                ent.ang_vel += dir_x * torque_sign * 2.35 * falloff;
-                ent.push_vel[0] += dir_x * 0.38 * falloff;
-                ent.push_vel[1] += dir_y * 0.16 * falloff;
-                ent.shimmer = (ent.shimmer + 0.9 * falloff).min(1.0);
+                ent.ang_vel += dir_x * torque_sign * 1.25 * falloff;
+                ent.push_vel[0] += dir_x * 0.22 * falloff;
+                ent.push_vel[1] += dir_y * 0.10 * falloff;
+                ent.shimmer = (ent.shimmer + 0.85 * falloff).min(1.0);
             }
         }
     }
@@ -225,18 +230,18 @@ impl EntityScene {
         }
 
         for ent in &mut self.entities {
-            // Spatial rolling wind gust evaluated at each entity's own X coordinate!
-            let spatial = sim_time * (1.15 + wind_val * 0.55) - ent.base_pos[0] * 3.8 + ent.phase;
-            let gust = (spatial.sin() * 0.68 + (spatial * 2.13 + ent.phase).sin() * 0.32)
-                * (0.045 + wind_val * 0.085)
+            // Gentle slow rolling breeze evaluated at each entity's own X coordinate!
+            let spatial = sim_time * (0.50 + wind_val * 0.22) - ent.base_pos[0] * 3.1 + ent.phase;
+            let gust = (spatial.sin() * 0.72 + (spatial * 1.85 + ent.phase).sin() * 0.28)
+                * (0.018 + wind_val * 0.032)
                 * ent.wind_gain;
             let target_angle = ent.base_rot + gust;
 
-            let ang_acc = (target_angle - ent.angle) * ent.stiffness - ent.ang_vel * ent.damping;
+            let ang_acc = (target_angle - ent.angle) * ent.stiffness * 0.72 - ent.ang_vel * (ent.damping * 1.25);
             ent.ang_vel += ang_acc * dt;
             ent.angle += ent.ang_vel * dt;
             // Clamp extreme rotations so stems stay grounded naturally
-            ent.angle = ent.angle.clamp(ent.base_rot - 0.55, ent.base_rot + 0.55);
+            ent.angle = ent.angle.clamp(ent.base_rot - 0.36, ent.base_rot + 0.36);
 
             // Soft translational spring back to base root
             for axis in 0..2 {

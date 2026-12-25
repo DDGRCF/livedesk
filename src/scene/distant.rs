@@ -227,11 +227,11 @@ impl DistantWorld {
             let r2 = self.next_f32();
             self.push_actor(Actor {
                 kind: DistantActorKind::MistWisp,
-                pos: [ox + (r1 - 0.5) * 0.06, oy + (r2 - 0.5) * 0.03],
-                vel: [0.016 + (r1 - 0.35) * 0.024, -(0.006 + r2 * 0.010)],
+                pos: [ox + (r1 - 0.5) * 0.05, oy + (r2 - 0.5) * 0.025],
+                vel: [0.012 + (r1 - 0.35) * 0.018, -(0.005 + r2 * 0.008)],
                 age: 0.0,
-                life: 3.4 + r1 * 1.8,
-                size: 0.065 + r2 * 0.055,
+                life: 3.0 + r1 * 1.5,
+                size: 0.034 + r2 * 0.028,
                 phase: i as f32 + r2 * 6.28,
                 seed: r1,
             });

@@ -95,6 +95,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vign = 1.0 - smoothstep(0.42, 0.98, length(vp * vec2<f32>(1.06, 1.0))) * mix(0.22, 0.36, night);
 
     // ONE unified exposure + ACES Filmic tone map (hardware sRGB target encodes linear -> sRGB cleanly!)
-    let mapped = tone_map_aces(max(col, vec3<f32>(0.0)) * vign * mix(1.26, 1.32, night) * u.sky_horizon.w);
+    let mapped = tone_map_aces(max(col, vec3<f32>(0.0)) * vign * mix(1.36, 1.42, night) * u.sky_horizon.w);
     return vec4<f32>(mapped, 1.0);
 }

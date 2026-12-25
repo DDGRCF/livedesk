@@ -1953,7 +1953,7 @@ impl Renderer {
                 wind.set_cursor(cx, cy);
             }
 
-            let wind_val = wind.update(dt, 1.35);
+            let wind_val = wind.update(dt, 0.85);
             entities.update(dt, t, wind_val, [cx, cy]);
             distant.update(dt, wind_val, light.night_factor);
             let par = wind.parallax_offset(0.18);

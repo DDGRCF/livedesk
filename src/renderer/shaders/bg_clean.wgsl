@@ -158,9 +158,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let bg_par = px * mix(0.008, 0.036, m0.a);
     let meadow_wave = vec2<f32>(
-        sin(uv.x * 8.5 - t * (1.45 + wind * 0.95) + uv.y * 4.2) * 0.0046,
-        cos(uv.y * 6.0 + t * 1.0) * 0.0014,
-    ) * (0.4 + wind * 0.75) * meadow_sway * castle_solid;
+        sin(uv.x * 6.8 - t * (0.58 + wind * 0.38) + uv.y * 3.6) * 0.0022,
+        cos(uv.y * 5.2 + t * 0.45) * 0.0007,
+    ) * (0.35 + wind * 0.55) * meadow_sway * castle_solid;
     let brush = impulse_displace(uv, mix(0.25, 0.70, meadow_sway) * castle_solid);
 
     let sample_uv = clamp(base_uv + bg_par + meadow_wave + brush, vec2<f32>(0.002), vec2<f32>(0.998));
@@ -198,32 +198,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
 
-    // Unified linear split-tone cinema lighting
+    // Unified linear split-tone cinema lighting (romantic French fairy-tale palette, zero muddy yellow!)
     let shadow_w = 1.0 - smoothstep(0.06, 0.46, lum);
     let high_w = smoothstep(0.24, 0.85, lum);
-    let golden_factor = clamp((u.sun_color.w - 0.50) * 2.1, 0.0, 1.0) * (1.0 - smoothstep(0.50, 0.90, night));
+    let golden_factor = clamp((u.sun_color.w - 0.48) * 2.0, 0.0, 1.0) * (1.0 - smoothstep(0.50, 0.90, night));
     let dawn_cool = smoothstep(0.65, 0.95, u.shadow_tint.w) * (1.0 - night);
 
     let shadow_grade = mix(
-        mix(vec3<f32>(0.68, 0.84, 0.94), shd_l * 1.9 + vec3<f32>(0.02, 0.025, 0.05), 0.72),
-        vec3<f32>(0.035, 0.058, 0.145),
+        mix(vec3<f32>(0.72, 0.86, 1.04), shd_l * 1.85 + vec3<f32>(0.03, 0.035, 0.075), 0.68),
+        vec3<f32>(0.045, 0.068, 0.175),
         night,
     );
     let high_grade = mix(
-        mix(vec3<f32>(0.98, 1.04, 1.08), sun_l * 1.55 + vec3<f32>(0.12), 0.78),
-        vec3<f32>(0.24, 0.35, 0.60),
+        mix(vec3<f32>(1.00, 1.02, 1.08), sun_l * 1.48 + vec3<f32>(0.14), 0.72),
+        vec3<f32>(0.28, 0.36, 0.66),
         night,
     );
 
     var col = raw * mix(shadow_grade, high_grade, smoothstep(0.06, 0.68, lum));
-    col = mix(col, col * vec3<f32>(0.84, 0.94, 1.18), dawn_cool * shadow_w * 0.55);
-    col = mix(col, col * (vec3<f32>(1.18, 0.64, 0.56) + sun_l * 0.65), golden_factor * (0.34 + 0.38 * high_w) * (1.0 - dawn_cool * 0.72));
-    col *= mix(1.0, 0.84, shadow_w * (0.35 + 0.45 * night));
+    col = mix(col, col * vec3<f32>(0.86, 0.94, 1.18), dawn_cool * shadow_w * 0.50);
+    // Romantic rose-pink & lavender twilight glow instead of muddy rust/yellow!
+    col = mix(col, col * (vec3<f32>(1.06, 0.78, 0.96) + sun_l * 0.52), golden_factor * (0.30 + 0.34 * high_w) * (1.0 - dawn_cool * 0.68));
+    col *= mix(1.0, 0.88, shadow_w * (0.30 + 0.40 * night));
 
-    // Rolling wind-swept sunlit patches gliding briskly across the hillside meadow
-    let dap_uv = vec2<f32>(uv.x * 1.6 - t * 0.045 * wind_speed, uv.y * 2.1 - t * 0.012);
+    // Distant & midground painterly wildflower drifts across the rolling green slopes!
+    // Seamlessly bridges foreground hero roses/peonies into the far valley & hills.
+    if uv.y > 0.48 && m.r < 0.22 {
+        let slope_band = smoothstep(0.50, 0.64, uv.y) * (1.0 - m.r * 3.0) * castle_solid;
+        // Include sunlit grassy slopes & meadow ridges, excluding deep dark pine trunks
+        let is_meadow = smoothstep(0.015, 0.085, lum) * smoothstep(-0.02, 0.08, raw.g - raw.b * 0.68);
+        let drift_n = lut4(vec2<f32>(uv.x * 3.2 + 0.13, uv.y * 5.8 + 0.41));
+        let micro_n = lut4(vec2<f32>(uv.x * 18.0 - 0.27, uv.y * 28.0 + 0.19));
+        let patch_mask = smoothstep(0.34, 0.70, drift_n.r) * smoothstep(0.30, 0.72, micro_n.g);
+        let speck = smoothstep(0.46, 0.86, micro_n.a) * (0.55 + 0.45 * drift_n.b);
+        // Stronger on the open midground meadow (`uv.y > 0.70`), softer aerial tint further up the hills
+        let near_slope_boost = mix(0.62, 1.15, smoothstep(0.58, 0.88, uv.y));
+        let flower_w = clamp((patch_mask * 0.68 + speck * 0.62) * slope_band * is_meadow * near_slope_boost, 0.0, 0.82);
+        if flower_w > 0.01 {
+            // Soft fairy-tale palette: lavender, blush rose, pearl cream, gentle butter-yellow
+            let c_lav = srgb_to_lin(vec3<f32>(0.78, 0.64, 0.96));
+            let c_rose = srgb_to_lin(vec3<f32>(0.98, 0.66, 0.78));
+            let c_cream = srgb_to_lin(vec3<f32>(0.99, 0.95, 0.91));
+            let c_gold = srgb_to_lin(vec3<f32>(1.00, 0.90, 0.64));
+            var fl_col = mix(c_lav, c_rose, smoothstep(0.28, 0.72, drift_n.g));
+            fl_col = mix(fl_col, c_cream, smoothstep(0.52, 0.82, micro_n.b) * 0.72);
+            fl_col = mix(fl_col, c_gold, smoothstep(0.68, 0.90, micro_n.r) * 0.38);
+            // Aerial perspective blends distant slope blossoms softly into mist & lighting
+            let far_fade = smoothstep(0.92, 0.50, uv.y);
+            let lit_fl = fl_col * mix(high_grade, sun_l * 1.18 + vec3<f32>(0.18), 0.42);
+            let aerial_fl = mix(lit_fl, mist_l * 0.96, far_fade * 0.36);
+            col = mix(col, aerial_fl, flower_w * mix(0.76, 0.46, night));
+        }
+    }
+
+    // Gentle sunlit patches drifting slowly across the hillside meadow
+    let dap_uv = vec2<f32>(uv.x * 1.6 - t * 0.022 * wind_speed, uv.y * 2.1 - t * 0.006);
     let dappled = smoothstep(0.42, 0.80, lut4(dap_uv).r) * (1.0 - m.r) * (1.0 - night);
-    col += raw * sun_l * dappled * 0.30;
+    col += raw * sun_l * dappled * 0.24;
 
     // Sky atmosphere base
     let sky_grad = mix(sky_top_l, sky_hor_l, pow(smoothstep(0.0, 0.54, uv.y), 1.15));
@@ -283,7 +314,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             night,
         );
         let c_col = mix(cloud_shd, cloud_hi, self_shadow);
-        let c_alpha = clamp(density * sky_env * sky_wake * 0.46, 0.0, 0.48);
+        let c_alpha = clamp(density * sky_env * sky_wake * 0.28, 0.0, 0.30);
         col = mix(col, c_col, c_alpha);
     }
 
@@ -299,9 +330,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let gorge_y = smoothstep(0.32, 0.44, uv.y) * (1.0 - smoothstep(0.58, 0.72, uv.y));
         let lower_zone = smoothstep(0.50, 0.64, uv.y);
         let pine_poke = mix(1.0, smoothstep(0.035, 0.145, static_lum), lower_zone * 0.88);
-        // Stronger where the valley naturally pools mist, gently quieter right over the chateau roof
-        let chateau_roof_clear = smoothstep(0.025, 0.085, length(vec2<f32>((uv.x - 0.635) * aspect, (uv.y - 0.455) * 1.4)));
-        let terrain_mask = gorge_y * (1.0 - m.r * 0.92) * pine_poke * (0.35 + 0.65 * chateau_roof_clear);
+        // Keep the central valley & baroque chateau corridor clear from frame 0!
+        let chateau_roof_clear = smoothstep(0.05, 0.16, length(vec2<f32>((uv.x - 0.635) * aspect, (uv.y - 0.46) * 1.3)));
+        let center_view_clear = smoothstep(0.08, 0.28, abs(uv.x - 0.52));
+        let terrain_mask = gorge_y * (1.0 - m.r * 0.94) * pine_poke
+            * (0.18 + 0.82 * chateau_roof_clear)
+            * (0.42 + 0.58 * center_view_clear);
 
         var cur_md = uv - cur;
         cur_md.x *= aspect;
@@ -312,23 +346,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mp_far = vec2<f32>(uv.x * 1.65 + px.x * 0.025, slope_y * 3.8 + 0.15);
         let mp_near = vec2<f32>(uv.x * 2.35 + px.x * 0.055, slope_y * 4.4 + 0.62);
 
-        let w_far = fluid_wisp(mp_far, t, 0.068 * wind_speed, -brush * 4.2);
-        let w_near = fluid_wisp(mp_near, t, 0.112 * wind_speed, -brush * 6.0);
+        let w_far = fluid_wisp(mp_far, t, 0.042 * wind_speed, -brush * 4.2);
+        let w_near = fluid_wisp(mp_near, t, 0.068 * wind_speed, -brush * 6.0);
 
-        let d_far = smoothstep(0.42, 0.78, w_far.x) * (0.62 + 0.38 * w_far.y);
-        let d_near = smoothstep(0.46, 0.82, w_near.x) * (0.55 + 0.45 * w_near.y);
+        let d_far = smoothstep(0.46, 0.82, w_far.x) * (0.62 + 0.38 * w_far.y);
+        let d_near = smoothstep(0.50, 0.86, w_near.x) * (0.55 + 0.45 * w_near.y);
 
-        // Luminous silky mist tint (catches golden sunbeams in daytime, silver-indigo moonlight at night!)
+        // Luminous silky mist tint (pearl-lavender in daytime, silver-indigo moonlight at night!)
         let mist_base = mix(
-            mix(mist_l * 1.08, sun_l * 1.24, 0.28 + golden_factor * 0.30),
-            mix(mist_l * 1.12, vec3<f32>(0.18, 0.27, 0.46), 0.42),
+            mix(mist_l * 1.10, sun_l * 1.18, 0.24 + golden_factor * 0.24),
+            mix(mist_l * 1.14, vec3<f32>(0.22, 0.28, 0.52), 0.42),
             night,
         );
-        let a_far = clamp(d_far * terrain_mask * mist_wake * u.mist_color.w * 0.42, 0.0, 0.38);
-        let a_near = clamp(d_near * terrain_mask * mist_wake * u.mist_color.w * 0.36, 0.0, 0.32);
+        let a_far = clamp(d_far * terrain_mask * mist_wake * u.mist_color.w * 0.24, 0.0, 0.22);
+        let a_near = clamp(d_near * terrain_mask * mist_wake * u.mist_color.w * 0.18, 0.0, 0.16);
 
-        col = mix(col, mist_base * (0.86 + 0.32 * w_far.y), a_far);
-        col = mix(col, mist_base * (0.94 + 0.36 * w_near.y), a_near);
+        col = mix(col, mist_base * (0.88 + 0.30 * w_far.y), a_far);
+        col = mix(col, mist_base * (0.94 + 0.32 * w_near.y), a_near);
     }
 
     if u.shooting_star.w > 0.5 && uv.y < 0.54 {

@@ -158,5 +158,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let mcol = mix(mist_l, sun_l, 0.22 * (1.0 - night));
-    return vec4<f32>(mcol, wisp * in.alpha * 0.24);
+    return vec4<f32>(mcol, wisp * in.alpha * 0.11);
 }

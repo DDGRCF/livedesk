@@ -109,11 +109,11 @@ impl WindState {
             }
         }
 
-        // Organic double-frequency wind wave + occasional gentle gust ("风起的花坡").
-        self.gust_phase += dt * 0.42;
-        let slow_gust = (self.gust_phase * 0.55).sin().max(0.0);
-        let gust_swell = slow_gust * slow_gust * 0.72;
-        let base_breeze = 0.34 + 0.16 * (self.gust_phase * 1.35).sin();
+        // Organic gentle double-frequency breeze + occasional soft swell ("微风拂过").
+        self.gust_phase += dt * 0.22;
+        let slow_gust = (self.gust_phase * 0.50).sin().max(0.0);
+        let gust_swell = slow_gust * slow_gust * 0.34;
+        let base_breeze = 0.18 + 0.08 * (self.gust_phase * 1.15).sin();
         (base_breeze + gust_swell) * wind_multiplier
     }
 

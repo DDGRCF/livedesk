@@ -128,19 +128,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let high_w = smoothstep(0.14, 0.54, lum);
 
     let shadow_grade = mix(
-        mix(vec3<f32>(0.54, 0.72, 0.84), shd_l * 1.85 + vec3<f32>(0.015, 0.02, 0.04), 0.74),
-        vec3<f32>(0.034, 0.058, 0.148),
+        mix(vec3<f32>(0.58, 0.76, 0.94), shd_l * 1.85 + vec3<f32>(0.025, 0.03, 0.065), 0.70),
+        vec3<f32>(0.044, 0.068, 0.175),
         night,
     );
     let high_grade = mix(
-        mix(vec3<f32>(0.94, 1.00, 1.04), sun_l * 1.54 + vec3<f32>(0.12), 0.78),
-        vec3<f32>(0.24, 0.36, 0.62),
+        mix(vec3<f32>(0.98, 1.02, 1.08), sun_l * 1.48 + vec3<f32>(0.14), 0.72),
+        vec3<f32>(0.28, 0.36, 0.66),
         night,
     );
 
     var col = raw * mix(shadow_grade, high_grade, smoothstep(0.03, 0.44, lum)) * dir_lit * valley_facing;
-    col = mix(col, col * vec3<f32>(0.84, 0.94, 1.18), dawn_cool * shadow_w * 0.50);
-    col = mix(col, col * (vec3<f32>(1.18, 0.62, 0.52) + sun_l * 0.68), golden_factor * (0.34 + 0.36 * high_w) * (1.0 - dawn_cool * 0.72));
+    col = mix(col, col * vec3<f32>(0.86, 0.94, 1.18), dawn_cool * shadow_w * 0.46);
+    // Romantic rose-pink & lavender twilight instead of muddy brown-yellow!
+    col = mix(col, col * (vec3<f32>(1.06, 0.78, 0.96) + sun_l * 0.54), golden_factor * (0.30 + 0.32 * high_w) * (1.0 - dawn_cool * 0.68));
 
     // Warm golden sky rim-light on upper hanging ivy vines & leaf edges (prevents black cutout look!)
     let edge_rim = smoothstep(0.92, 0.30, clean_a);
