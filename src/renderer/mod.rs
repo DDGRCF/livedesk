@@ -272,39 +272,60 @@ fn tier_for_device_type(dt: DeviceType) -> RenderTier {
     }
 }
 
+/// Generate a compact 256x256 4-channel seamless periodic FBM LUT once at startup (256 KB VRAM).
+///   R = broad smooth cloud/fog FBM (4+8+16)
+///   G = phase-shifted orthogonal FBM for silky domain warping
+///   B = fine wispy filament detail (12+24+48)
+///   A = soft medium billow (6+12+24)
+/// CPU bytes are dropped immediately after GPU upload.
 fn generate_tileable_noise_lut(size: u32) -> Vec<u8> {
-    fn hash_wrap(ix: i32, iy: i32, period: i32) -> f32 {
+    fn hash_wrap(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
         let x = ix.rem_euclid(period) as u32;
         let y = iy.rem_euclid(period) as u32;
-        let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263));
+        let mut h = x
+            .wrapping_mul(374761393)
+            .wrapping_add(y.wrapping_mul(668265263))
+            .wrapping_add(seed.wrapping_mul(1442695041));
         h = (h ^ (h >> 13)).wrapping_mul(1274126177);
         ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
     }
-    fn smooth_grid(u: f32, v: f32, period: i32) -> f32 {
+    fn smooth_grid(u: f32, v: f32, period: i32, seed: u32) -> f32 {
         let x = u * period as f32;
         let y = v * period as f32;
         let ix = x.floor() as i32;
         let iy = y.floor() as i32;
         let fx = x - ix as f32;
         let fy = y - iy as f32;
-        let sx = fx * fx * (3.0 - 2.0 * fx);
-        let sy = fy * fy * (3.0 - 2.0 * fy);
-        let a = hash_wrap(ix, iy, period);
-        let b = hash_wrap(ix + 1, iy, period);
-        let c = hash_wrap(ix, iy + 1, period);
-        let d = hash_wrap(ix + 1, iy + 1, period);
+        // Quintic C2 Hermite curve eliminates grid-line artifacts completely!
+        let sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+        let sy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+        let a = hash_wrap(ix, iy, period, seed);
+        let b = hash_wrap(ix + 1, iy, period, seed);
+        let c = hash_wrap(ix, iy + 1, period, seed);
+        let d = hash_wrap(ix + 1, iy + 1, period, seed);
         (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy
     }
-    let mut data = Vec::with_capacity((size * size) as usize);
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         let v = y as f32 / size as f32;
         for x in 0..size {
             let u = x as f32 / size as f32;
-            let n = smooth_grid(u, v, 4) * 0.50
-                + smooth_grid(u, v, 8) * 0.28
-                + smooth_grid(u, v, 16) * 0.14
-                + smooth_grid(u, v, 32) * 0.08;
-            data.push((n.clamp(0.0, 1.0) * 255.0) as u8);
+            let r = smooth_grid(u, v, 3, 1) * 0.52
+                + smooth_grid(u, v, 6, 2) * 0.30
+                + smooth_grid(u, v, 12, 3) * 0.18;
+            let g = smooth_grid(u, v, 4, 17) * 0.50
+                + smooth_grid(u, v, 8, 19) * 0.32
+                + smooth_grid(u, v, 16, 23) * 0.18;
+            let b = smooth_grid(u, v, 10, 41) * 0.45
+                + smooth_grid(u, v, 20, 43) * 0.33
+                + smooth_grid(u, v, 40, 47) * 0.22;
+            let a = smooth_grid(u, v, 5, 71) * 0.48
+                + smooth_grid(u, v, 10, 73) * 0.32
+                + smooth_grid(u, v, 20, 79) * 0.20;
+            data.push((r.clamp(0.0, 1.0) * 255.0) as u8);
+            data.push((g.clamp(0.0, 1.0) * 255.0) as u8);
+            data.push((b.clamp(0.0, 1.0) * 255.0) as u8);
+            data.push((a.clamp(0.0, 1.0) * 255.0) as u8);
         }
     }
     data
@@ -557,7 +578,7 @@ fn build_scene_resources(
 ) -> SceneResources {
     let lut_size = 256u32;
     let noise_tex = device.create_texture(&TextureDescriptor {
-        label: Some("mist-noise-lut"),
+        label: Some("mist-noise-lut-rgba"),
         size: Extent3d {
             width: lut_size,
             height: lut_size,
@@ -566,7 +587,7 @@ fn build_scene_resources(
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::R8Unorm,
+        format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -582,7 +603,7 @@ fn build_scene_resources(
             &lut_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(lut_size),
+                bytes_per_row: Some(lut_size * 4),
                 rows_per_image: Some(lut_size),
             },
             Extent3d {
@@ -937,135 +958,9 @@ fn build_scene_resources(
             ],
         });
 
-        // Build optional 2-layer cinema VFX atmospheric cards pass (clouds + silky alpine mist!)
-        let atmo_pass = scene.atmo_layers_rgba.as_ref().map(|layers| {
-            let aw = scene.atmo_width;
-            let ah = scene.atmo_height;
-            let atmo_tex = device.create_texture(&TextureDescriptor {
-                label: Some("vfx-atmo-array"),
-                size: Extent3d {
-                    width: aw,
-                    height: ah,
-                    depth_or_array_layers: 2,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8UnormSrgb,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &atmo_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                layers,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(aw * 4),
-                    rows_per_image: Some(ah),
-                },
-                Extent3d {
-                    width: aw,
-                    height: ah,
-                    depth_or_array_layers: 2,
-                },
-            );
-            let atmo_view = atmo_tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(TextureViewDimension::D2Array),
-                ..Default::default()
-            });
-            let a_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some("atmo-bgl"),
-                entries: &[
-                    BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: ShaderStages::VERTEX_FRAGMENT,
-                        ty: BindingType::Buffer {
-                            ty: BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: ShaderStages::FRAGMENT,
-                        ty: BindingType::Texture {
-                            sample_type: TextureSampleType::Float { filterable: true },
-                            view_dimension: TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: ShaderStages::FRAGMENT,
-                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-            let a_bg = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("atmo-bg"),
-                layout: &a_bgl,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(&atmo_view),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(&clamp_samp),
-                    },
-                ],
-            });
-            let a_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("atmo-layout"),
-                bind_group_layouts: &[&a_bgl],
-                push_constant_ranges: &[],
-            });
-            let a_shader = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some("atmo-cards-wgsl"),
-                source: ShaderSource::Wgsl(include_str!("shaders/atmo_cards.wgsl").into()),
-            });
-            let a_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("atmo-pipeline"),
-                layout: Some(&a_layout),
-                vertex: VertexState {
-                    module: &a_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(FragmentState {
-                    module: &a_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(ColorTargetState {
-                        format,
-                        blend: Some(BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-            AtmoPass {
-                pipeline: a_pipeline,
-                bind_group: a_bg,
-            }
-        });
+        // Disable stiff rectangular `atmo_cards` planks in favor of fluid domain-warped
+        // living clouds & terrain-occluded rolling gorge mist directly inside `bg_clean.wgsl`!
+        let atmo_pass: Option<AtmoPass> = None;
 
         // `scene` (all CPU RGBA buffers) dropped immediately here!
         return SceneResources {
