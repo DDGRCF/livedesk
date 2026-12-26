@@ -2,6 +2,8 @@
 
 超轻量级 Rust + `wgpu` 互动童话桌面壁纸引擎（支持 **Windows** 与 **Linux**）。
 
+下一版计划以手绘花塘为场景，加入 2.5D 分层互动和睡莲养成。设计目标、重构顺序和验收方法见[重构方案](docs/refactor.md)。
+
 ## 特性
 
 - **极致轻量与低系统开销**：Release 体积约 **4.3 MB**，无 WebView / 无游戏引擎 / 无 `tokio`；使用 `ControlFlow::WaitUntil` 按需降帧（不调用 `timeBeginPeriod(1)`），全屏游戏/视频自动停帧（`0% GPU`）。
@@ -52,4 +54,4 @@ cargo build --release
 
 ## 资源替换
 
-当前内置零依赖程序化多层 WGSL 场景；后续替换 4K 正式分层美术资产请参考 [assets/README.md](assets/README.md)。
+当前花坡场景优先加载背景图与独立花草贴图，背景不可用时回退到程序化场景。详见[资源说明](assets/README.md)。
