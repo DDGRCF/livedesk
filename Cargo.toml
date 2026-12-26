@@ -1,8 +1,8 @@
 [package]
 name = "livedesk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight interactive fantasy wallpaper engine (Wind-Swept Flower Hill) with 5-period dynamic lighting and GPU->iGPU->Software fallback"
+description = "花影游塘 · 轻量手绘 2.5D 互动桌面"
 license = "MIT"
 
 [dependencies]

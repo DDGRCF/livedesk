@@ -1,57 +1,42 @@
-# livedesk · 《风起的花坡》
+# livedesk · 《花影游塘》
 
-超轻量级 Rust + `wgpu` 互动童话桌面壁纸引擎（支持 **Windows** 与 **Linux**）。
+Windows 和 Linux 上的手绘 2.5D 互动桌面。粉色花枝垂到池边，鸭群带着倒影穿过水面，锦鲤在浮叶下面游动。桌面没有常驻操作面板。
 
-下一版计划以手绘花塘为场景，加入 2.5D 分层互动和睡莲养成。设计目标、重构顺序和验收方法见[重构方案](docs/refactor.md)。
+## 运行
 
-## 特性
+从 [GitHub Releases](https://github.com/DDGRCF/livedesk/releases/latest) 下载对应的 x64 压缩包并解压。Windows 在 PowerShell 运行 `./livedesk.exe --preview`，Linux 在终端运行 `./livedesk --preview`。素材已内嵌。
 
-- **极致轻量与低系统开销**：Release 体积约 **4.3 MB**，无 WebView / 无游戏引擎 / 无 `tokio`；使用 `ControlFlow::WaitUntil` 按需降帧（不调用 `timeBeginPeriod(1)`），全屏游戏/视频自动停帧（`0% GPU`）。
-- **三级渲染器自动降级**：启动按 **独显 → 核显 → 虚拟 GPU → 软件渲染（Windows DX12 WARP / Linux Vulkan llvmpipe）** 顺序选卡与故障降级，优先探测主后端避免多余 EGL/GL 初始化。
-- **五时段连续光影**：由系统真实时间平滑插值驱动 **清晨 / 上午 / 下午 / 黄昏 / 夜晚**（跨午夜无缝衔接）。
-- **原始神秘氛围与沉浸花框**：中景克制留白、动态 LUT 流动山雾与斜光束，搭配强视差环抱前景花框、花瓣背光透光、露珠高光及鼠标拂花/涟漪互动。
-- **Windows 桌面深度适配**：兼容 Win10 与 Win11 24H2 双模式 `WorkerW` 嵌入、电池省电降帧与无钩子 `GetCursorPos` 低频采样。
-- **Linux 桌面与低开销支持**：
-  - **Wayland (Hyprland / Sway / Niri / River / Labwc 等 wlroots 系)**：原生 `zwlr_layer_shell_v1` (`Layer::Background`) 背景壁纸层 + 指针视差/轻风交互；
-  - **X11 (XFCE / i3 / Openbox / KDE X11 等)**：自动设置 `_NET_WM_WINDOW_TYPE_DESKTOP` 无边框桌面窗口；
-  - **GNOME Wayland**：Mutter 不支持 `wlr-layer-shell`，自动优雅回退为窗口预览模式；
-  - **电池检测**：纯 `sysfs` 读取 `/sys/class/power_supply`，自动忽略鼠标/键盘等 `scope=Device` 外设电池。
-- **零 CPU 粒子开销**：飘落花瓣与夜光萤火虫全在 GPU 顶点着色器无状态实例化渲染。
-
-## 快速运行
+也可以在准备好 Rust 和依赖缓存后从源码构建。
 
 ```bash
-# 构建 Release
-cargo build --release
-
-# 默认壁纸模式（Win WorkerW / Linux X11 或 wlroots layer-shell；GNOME 自动回退预览窗口）
-./target/release/livedesk
-
-# 跟随真实时间窗口预览
-./target/release/livedesk --preview
-
-# 60 秒快进体验完整一天
-./target/release/livedesk --preview --hour 5.5 --time-speed 1440
-
-# 指定渲染档位（auto / igpu / cpu）
-./target/release/livedesk --preview --tier igpu
-./target/release/livedesk --preview --tier cpu
-
-# 无头离屏渲染快照自检（无需显示器）
-./target/release/livedesk --snapshot /tmp/flower_dusk.ppm --hour 18.5
+cargo build --release --offline
+./target/release/livedesk --preview --hour 10
 ```
 
-## 预览快捷键
+不带参数时尝试进入壁纸模式。Windows 使用 WorkerW，Linux 支持 X11 和提供 wlr-layer-shell 的 Wayland 桌面。无法嵌入时回退到窗口预览。桌面是否提供指针与点击事件取决于系统，预览窗口可以体验全部交互。
 
-- `1`–`5`：清晨 / 上午 / 下午 / 黄昏 / 夜晚
-- `0` / `R`：恢复跟随系统真实时间
-- `T`：开关 24 小时快进演示（60 秒逛完一天）
-- `Space`：暂停 / 继续
-- `F`：切换微风强度
-- `M`：开关雾中远方神秘微光
-- 鼠标移动：阻尼视差 + 拂花互动；左键点击：微风涟漪
-- `Esc` / `Q`：退出
+## 和花塘互动
 
-## 资源替换
+- 两侧树木随风摇曳。拂过树枝会带动相连的枝梢，点击花枝会抖落花瓣。
+- 移动指针掠过池水，鱼会转向避让。每只鸭子独自选路、转身、低头觅食，小鸭有时会跟着大鸭游。
+- **按住一只鸭子约 0.7 秒**，它会拍水起飞。离开 5.5 到 11.5 秒后，从左岸或右岸悄悄探头，再游回来。短按只会惊动它，提前松开或拖开可取消起飞。
+- **左键点击空水面投喂**，最多撒下三粒金色鱼食。锦鲤会转向追食，吃到后腹部变圆，再慢慢恢复。每条鱼前八次吃食都会增加体长和鳍宽，成长进度会保留。
+- 点击右下方带露珠的浮叶照料睡莲。每日最多推进一次，依次长出绿苞、显色、开花，离开多日不会倒退。
+- 按 `1` 至 `5` 切换时段，`0` 或 `R` 恢复系统时间，`T` 快进一天。快进只改变光照。
+- `Space` 暂停或继续，`F` 切换风力，`M` 开关夜间萤火，`Esc` 或 `Q` 退出。
 
-当前花坡场景优先加载背景图与独立花草贴图，背景不可用时回退到程序化场景。详见[资源说明](assets/README.md)。
+养成进度保存在用户配置目录 `livedesk/pond-v1.toml`，与 `config.toml` 分开。Linux 使用 `$XDG_CONFIG_HOME` 或 `~/.config`，Windows 使用 `%APPDATA%`。快照和自动演示使用临时场景，不读写花塘存档。
+
+## 渲染与验证
+
+窗口、壁纸和离屏导出使用同一套渲染流程。鸭群使用三维骨骼和手绘羽毛纹理，先渲染到透明图集，随后与水面倒影一起合成。底图不做动态扭曲。锦鲤由分段网格和胸鳍组成，花枝绕锚点摆动，水面用行进波计算光照。落花与萤火由 GPU 实例化。自动选卡按独显、核显、虚拟 GPU、软件渲染依次尝试。可用 `--tier igpu` 优先核显，或 `--tier cpu` 指定软件渲染。
+
+```bash
+cargo test --offline
+./target/release/livedesk --snapshot /tmp/livedesk_check.ppm --hour 18.5
+./target/release/livedesk --preview --tier igpu --frames 120
+```
+
+`--demo-interaction <目录>` 会导出 588 张 1280 × 720 的 PPM 和指针轨迹，约需 1.52 GiB 空间。默认帧率为 24 FPS，可用 `--demo-fps 48` 导出更流畅的版本，所需空间也会翻倍。请使用独立临时目录并在检查后清理。
+
+[资源与绘制说明](assets/README.md) · [重构方案](docs/refactor.md) · [工程约束](docs/engineering.md)

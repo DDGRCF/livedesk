@@ -7,8 +7,8 @@
 
 use crate::config::Config;
 use crate::platform::linux;
-use crate::renderer::{Renderer, SceneUniform};
-use crate::scene::{distant::DistantWorld, entities::EntityScene, time_of_day, wind::WindState};
+use crate::renderer::Renderer;
+use crate::scene::{time_of_day, Pond};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -48,7 +48,7 @@ struct WaylandState {
     resized: bool,
     cursor_px: (f64, f64),
     cursor_moved: bool,
-    clicked: bool,
+    buttons: Vec<(bool, (f64, f64))>,
 }
 
 impl Default for WaylandState {
@@ -65,7 +65,7 @@ impl Default for WaylandState {
             resized: false,
             cursor_px: (960.0, 540.0),
             cursor_moved: false,
-            clicked: false,
+            buttons: Vec::new(),
         }
     }
 }
@@ -197,7 +197,12 @@ impl Dispatch<WlPointer, ()> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Motion {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
@@ -211,15 +216,15 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 ..
             } => {
                 // BTN_LEFT = 0x110
-                if button == 0x110
-                    && matches!(
+                if button == 0x110 {
+                    let pressed = matches!(
                         btn_state,
                         wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
-                    )
-                {
-                    state.clicked = true;
+                    );
+                    state.buttons.push((pressed, state.cursor_px));
                 }
             }
+            wl_pointer::Event::Leave { .. } => state.buttons.push((false, state.cursor_px)),
             _ => {}
         }
     }
@@ -232,8 +237,7 @@ pub fn run_wallpaper(
     time_speed: f32,
     max_frames: Option<u64>,
 ) -> Result<(), LayerShellError> {
-    let conn =
-        Connection::connect_to_env().map_err(|e| LayerShellError::Connect(e.to_string()))?;
+    let conn = Connection::connect_to_env().map_err(|e| LayerShellError::Connect(e.to_string()))?;
     let display = conn.display();
     let mut event_queue = conn.new_event_queue();
     let qh = event_queue.handle();
@@ -244,7 +248,8 @@ pub fn run_wallpaper(
         .roundtrip(&mut state)
         .map_err(|e| LayerShellError::Connect(e.to_string()))?;
 
-    let (Some(compositor), Some(layer_shell)) = (state.compositor.clone(), state.layer_shell.clone())
+    let (Some(compositor), Some(layer_shell)) =
+        (state.compositor.clone(), state.layer_shell.clone())
     else {
         return Err(LayerShellError::Unsupported);
     };
@@ -299,12 +304,7 @@ pub fn run_wallpaper(
         renderer.tier.label()
     );
 
-    let mut wind = WindState::new();
-    let mut entities = EntityScene::new();
-    let mut distant = DistantWorld::new();
-    let mut last_night_factor = 0.0f32;
-    let mut last_disc_pos = [0.5f32, 0.2];
-    let mut sim_time = 0.0f32;
+    let mut pond = Pond::live();
     let mut demo_hour = hour_override.or(cfg.fixed_hour);
     let mut last_frame = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(5);
@@ -312,7 +312,21 @@ pub fn run_wallpaper(
     let mut frames_done = 0u64;
 
     while !state.closed {
-        let _ = event_queue.dispatch_pending(&mut state);
+        // 先非阻塞读取套接字，避免仅处理队列中旧事件而收不到指针移动。
+        if let Some(reader) = conn.prepare_read() {
+            if let Err(err) = reader.read() {
+                if !matches!(&err, wayland_client::backend::WaylandError::Io(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+                {
+                    return Err(LayerShellError::Connect(err.to_string()));
+                }
+            }
+        }
+        event_queue
+            .dispatch_pending(&mut state)
+            .map_err(|e| LayerShellError::Connect(e.to_string()))?;
+        if state.closed {
+            break;
+        }
         let _ = conn.flush();
 
         if state.resized {
@@ -320,36 +334,34 @@ pub fn run_wallpaper(
             renderer.resize(state.width, state.height);
         }
 
+        for (pressed, (x, y)) in state.buttons.drain(..) {
+            if pressed {
+                pond.point(
+                    x as f32 / state.width.max(1) as f32,
+                    y as f32 / state.height.max(1) as f32,
+                    renderer.aspect(),
+                    true,
+                );
+            } else {
+                pond.release();
+            }
+        }
         if state.cursor_moved {
+            let nx = (state.cursor_px.0 as f32 / state.width.max(1) as f32).clamp(0.0, 1.0);
+            let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
+            pond.point(nx, ny, renderer.aspect(), false);
             state.cursor_moved = false;
-            let nx = (state.cursor_px.0 as f32 / state.width.max(1) as f32).clamp(0.0, 1.0);
-            let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
-            wind.set_cursor(nx, ny);
-            entities.apply_cursor_brush(nx, ny, renderer.aspect());
-            distant.on_hover(nx, ny, last_night_factor);
         }
-        if state.clicked {
-            state.clicked = false;
-            let nx = (state.cursor_px.0 as f32 / state.width.max(1) as f32).clamp(0.0, 1.0);
-            let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
-            wind.trigger_ripple(nx, ny);
-            entities.apply_click(nx, ny, renderer.aspect());
-            distant.on_click(nx, ny, last_night_factor, last_disc_pos);
-        }
-
         let now = Instant::now();
         if now - last_status >= Duration::from_millis(1500) {
             last_status = now;
             on_battery = linux::is_on_battery();
+            pond.garden.refresh_day();
         }
 
-        let dt = (now - last_frame).as_secs_f32().clamp(0.0, 0.12);
+        let dt = (now - last_frame).as_secs_f32().clamp(0.0, 0.15);
         last_frame = now;
-        sim_time += dt;
-
-        let wind_val = wind.update(dt, cfg.wind_strength);
-        let nx = (state.cursor_px.0 as f32 / state.width.max(1) as f32).clamp(0.0, 1.0);
-        let ny = (state.cursor_px.1 as f32 / state.height.max(1) as f32).clamp(0.0, 1.0);
+        pond.update(dt, renderer.aspect(), cfg);
         let hour = if let Some(h) = demo_hour.as_mut() {
             if time_speed > 1.5 {
                 *h = (*h + dt * time_speed / 3600.0).rem_euclid(24.0);
@@ -359,34 +371,7 @@ pub fn run_wallpaper(
             time_of_day::current_local_hour()
         };
         let light = time_of_day::evaluate(hour);
-        last_night_factor = light.night_factor;
-        last_disc_pos = light.disc_pos;
-        entities.update(dt, sim_time, wind_val, [nx, ny]);
-        distant.update(dt, wind_val, light.night_factor);
-        let par = wind.parallax_offset(cfg.parallax_strength * 0.22);
-        let instances = entities.build_instances(renderer.aspect(), par);
-        let dist_insts = distant.build_instances(par);
-
-        let uniform = SceneUniform::from_state(
-            sim_time,
-            wind_val,
-            renderer.aspect(),
-            par,
-            renderer.tier.quality_level(),
-            cfg.distant_mystery_glow,
-            &light,
-            [nx, ny, entities.castle_glow, if wind.is_idle() { 0.0 } else { 1.0 }],
-            [
-                entities.shooting_star_origin[0],
-                entities.shooting_star_origin[1],
-                entities.shooting_star_t,
-                if entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
-            ],
-            distant.sky_event,
-            wind.packed_impulses(),
-        );
-
-        match renderer.render(&uniform, &dist_insts, &instances) {
+        match renderer.render(&pond, &light, cfg.distant_mystery_glow) {
             Ok(()) => {}
             Err(SurfaceError::Lost | SurfaceError::Outdated) => {
                 renderer.resize(state.width, state.height);
@@ -401,16 +386,7 @@ pub fn run_wallpaper(
             }
         }
 
-        let idle = wind.is_idle() && !entities.is_moving() && !distant.is_active();
-        let mut fps = if idle {
-            cfg.idle_fps.unwrap_or_else(|| renderer.tier.idle_fps())
-        } else {
-            cfg.max_fps.unwrap_or_else(|| renderer.tier.active_fps())
-        };
-        if cfg.battery_saver && on_battery {
-            fps = ((fps as f32) * 0.7).max(6.0) as u32;
-        }
-        let interval = Duration::from_secs_f64(1.0 / fps.max(4) as f64);
+        let interval = renderer.tier.interval(cfg, pond.idle(), on_battery);
         let elapsed = last_frame.elapsed();
         if elapsed < interval {
             std::thread::sleep(interval - elapsed);

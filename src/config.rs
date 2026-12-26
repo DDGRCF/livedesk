@@ -41,7 +41,7 @@ pub struct Config {
     pub pause_on_fullscreen: bool,
     /// Lower FPS slightly when laptop is running on battery.
     pub battery_saver: bool,
-    /// Show subtle ancient distant ember glow in the mist.
+    /// 夜间萤火开关，保留原配置键以兼容已有设置。
     pub distant_mystery_glow: bool,
 }
 

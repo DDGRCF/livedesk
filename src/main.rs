@@ -5,8 +5,8 @@ mod renderer;
 mod scene;
 
 use config::{AdapterPreference, Config};
-use renderer::{Renderer, SceneUniform};
-use scene::{distant::DistantWorld, entities::EntityScene, time_of_day, wind::WindState};
+use renderer::Renderer;
+use scene::{time_of_day, Pond};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wgpu::SurfaceError;
@@ -57,6 +57,7 @@ struct CliArgs {
     tier_override: Option<AdapterPreference>,
     snapshot_path: Option<String>,
     demo_interaction_dir: Option<String>,
+    demo_fps: u32,
     max_frames: Option<u64>,
 }
 
@@ -68,6 +69,7 @@ fn parse_args() -> CliArgs {
         tier_override: None,
         snapshot_path: None,
         demo_interaction_dir: None,
+        demo_fps: 24,
         max_frames: None,
     };
     let mut it = std::env::args().skip(1);
@@ -101,6 +103,11 @@ fn parse_args() -> CliArgs {
             "--demo-interaction" => {
                 args.demo_interaction_dir = it.next();
             }
+            "--demo-fps" => {
+                if let Some(v) = it.next().and_then(|s| s.parse::<u32>().ok()) {
+                    args.demo_fps = v.clamp(8, 60);
+                }
+            }
             "--frames" => {
                 if let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) {
                     args.max_frames = Some(v.max(1));
@@ -108,7 +115,7 @@ fn parse_args() -> CliArgs {
             }
             "--help" | "-h" => {
                 println!(
-                    "livedesk 《风起的花坡》轻量互动桌面 (Windows / Linux)\n\
+                    "livedesk 《花影游塘》轻量互动桌面 (Windows / Linux)\n\
                      用法: livedesk [选项]\n\
                        --wallpaper            壁纸模式（默认：Win WorkerW / Linux X11 或 wlroots layer-shell）\n\
                        --preview              以窗口预览模式运行（不嵌入桌面）\n\
@@ -116,10 +123,12 @@ fn parse_args() -> CliArgs {
                        --time-speed <倍速>    时间流逝倍速（如 1440 = 60秒体验完整一天）\n\
                        --tier <auto|igpu|cpu> 渲染适配器优先级（默认 auto: 独显→核显→软件）\n\
                        --snapshot <path.ppm>  离屏渲染一帧为 PPM 快照（无需显示器，用于测试）\n\
+                       --demo-interaction <dir>  离屏导出花塘互动演示帧序列\n\
+                       --demo-fps <8..60>      演示帧率，默认 24\n\
                        --frames <N>           渲染 N 帧后自动退出（用于压测/自检）\n\
                      预览按键:\n\
                        1-5 切换清晨/上午/下午/黄昏/夜晚 | 0/R 跟随系统时间 | T 快进一天\n\
-                       Space 暂停/继续 | F 切换微风强度 | M 远方神秘微光 | Esc/Q 退出"
+                       Space 暂停/继续 | F 切换微风强度 | M 夜间萤火 | Esc/Q 退出"
                 );
                 std::process::exit(0);
             }
@@ -136,7 +145,6 @@ struct App {
     renderer: Option<Renderer>,
     wallpaper_mode: bool,
 
-    start_instant: Instant,
     last_frame: Instant,
     last_status_check: Instant,
     last_title_update: Instant,
@@ -144,14 +152,9 @@ struct App {
     on_battery: bool,
     user_paused: bool,
 
-    sim_time: f32,
     demo_hour: Option<f32>,
     time_speed: f32,
-    wind: WindState,
-    entities: EntityScene,
-    distant: DistantWorld,
-    last_night_factor: f32,
-    last_disc_pos: [f32; 2],
+    pond: Pond,
     cursor_norm: (f32, f32),
     win_size: (u32, u32),
     strong_wind: bool,
@@ -173,21 +176,17 @@ impl App {
             window: None,
             renderer: None,
             wallpaper_mode: false,
-            start_instant: now,
+
             last_frame: now,
             last_status_check: now - Duration::from_secs(5),
             last_title_update: now - Duration::from_secs(5),
             fullscreen_paused: false,
             on_battery: false,
             user_paused: false,
-            sim_time: 0.0,
+
             demo_hour,
             time_speed,
-            wind: WindState::new(),
-            entities: EntityScene::new(),
-            distant: DistantWorld::new(),
-            last_night_factor: 0.0,
-            last_disc_pos: [0.5, 0.2],
+            pond: Pond::live(),
             cursor_norm: (0.5, 0.5),
             win_size: (1280, 720),
             strong_wind: false,
@@ -210,17 +209,8 @@ impl App {
         let Some(r) = self.renderer.as_ref() else {
             return Duration::from_millis(500);
         };
-        let idle = self.wind.is_idle() && !self.entities.is_moving() && !self.distant.is_active();
-        let mut fps = if idle {
-            self.cfg.idle_fps.unwrap_or_else(|| r.tier.idle_fps())
-        } else {
-            self.cfg.max_fps.unwrap_or_else(|| r.tier.active_fps())
-        };
-        if self.cfg.battery_saver && self.on_battery {
-            fps = ((fps as f32) * 0.7).max(6.0) as u32;
-        }
-        fps = fps.max(4);
-        Duration::from_secs_f64(1.0 / fps as f64)
+        r.tier
+            .interval(&self.cfg, self.pond.idle(), self.on_battery)
     }
 
     fn update_title(&mut self, hour: f32, period: &str) {
@@ -245,7 +235,7 @@ impl App {
             "实时"
         };
         win.set_title(&format!(
-            "《风起的花坡》· {period} {hh:02}:{mm:02} ({mode}) | {} [{}]",
+            "《花影游塘》· {period} {hh:02}:{mm:02} ({mode}) | {} [{}]",
             r.tier.label(),
             r.adapter_info.name
         ));
@@ -276,7 +266,7 @@ impl ApplicationHandler for App {
         }
 
         let mut attrs = Window::default_attributes()
-            .with_title("《风起的花坡》")
+            .with_title("《花影游塘》")
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_decorations(self.cli.preview_window);
 
@@ -313,7 +303,7 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
                 self.window = Some(window);
-                let _ = self.start_instant;
+
                 let h = if let Some(dh) = self.demo_hour {
                     dh
                 } else {
@@ -349,25 +339,31 @@ impl ApplicationHandler for App {
                 let nx = (position.x as f32 / self.win_size.0.max(1) as f32).clamp(0.0, 1.0);
                 let ny = (position.y as f32 / self.win_size.1.max(1) as f32).clamp(0.0, 1.0);
                 self.cursor_norm = (nx, ny);
-                self.wind.set_cursor(nx, ny);
-                let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
-                self.entities.apply_cursor_brush(nx, ny, aspect);
-                self.distant.on_hover(nx, ny, self.last_night_factor);
+                self.pond.point(
+                    nx,
+                    ny,
+                    self.win_size.0 as f32 / self.win_size.1 as f32,
+                    false,
+                );
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            }
+            | WindowEvent::Focused(false)
+            | WindowEvent::CursorLeft { .. } => self.pond.release(),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.user_paused || self.fullscreen_paused {
+                    return;
+                }
                 let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
-                self.wind.trigger_ripple(self.cursor_norm.0, self.cursor_norm.1);
-                self.entities.apply_click(self.cursor_norm.0, self.cursor_norm.1, aspect);
-                self.distant.on_click(
-                    self.cursor_norm.0,
-                    self.cursor_norm.1,
-                    self.last_night_factor,
-                    self.last_disc_pos,
-                );
+                self.pond
+                    .point(self.cursor_norm.0, self.cursor_norm.1, aspect, true);
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
@@ -410,13 +406,13 @@ impl ApplicationHandler for App {
                             }
                         }
                         KeyCode::Space => {
+                            self.pond.release();
                             self.user_paused = !self.user_paused;
                         }
                         KeyCode::KeyF => {
                             self.strong_wind = !self.strong_wind;
                             let mult = if self.strong_wind { 1.8 } else { 1.0 };
                             self.cfg.wind_strength = mult;
-                            self.wind.trigger_ripple(0.15, 0.72);
                         }
                         KeyCode::KeyM => {
                             self.cfg.distant_mystery_glow = !self.cfg.distant_mystery_glow;
@@ -428,7 +424,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.12);
+                let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.15);
                 self.last_frame = now;
 
                 if self.user_paused || self.fullscreen_paused {
@@ -439,59 +435,30 @@ impl ApplicationHandler for App {
                 if self.wallpaper_mode {
                     if let Some((cx, cy)) = platform::poll_cursor_normalized() {
                         self.cursor_norm = (cx, cy);
-                        self.wind.set_cursor(cx, cy);
-                        let aspect = self.win_size.0.max(1) as f32 / self.win_size.1.max(1) as f32;
-                        self.entities.apply_cursor_brush(cx, cy, aspect);
+                        self.pond.point(
+                            cx,
+                            cy,
+                            self.win_size.0 as f32 / self.win_size.1 as f32,
+                            false,
+                        );
                     }
                 }
-
-                self.sim_time += dt;
-                let wind_val = self.wind.update(dt, self.cfg.wind_strength);
+                self.pond.update(
+                    dt,
+                    self.win_size.0 as f32 / self.win_size.1 as f32,
+                    &self.cfg,
+                );
                 let hour = self.current_hour(dt);
                 let light = time_of_day::evaluate(hour);
-                self.last_night_factor = light.night_factor;
-                self.last_disc_pos = light.disc_pos;
-                self.entities
-                    .update(dt, self.sim_time, wind_val, [self.cursor_norm.0, self.cursor_norm.1]);
-                self.distant.update(dt, wind_val, light.night_factor);
-
                 if now - self.last_title_update >= Duration::from_millis(500) {
                     self.last_title_update = now;
                     self.update_title(light.hour, light.period_name);
                 }
 
-                let render_res = if let Some(r) = self.renderer.as_mut() {
-                    let par = self.wind.parallax_offset(self.cfg.parallax_strength * 0.22);
-                    let instances = self.entities.build_instances(r.aspect(), par);
-                    let dist_insts = self.distant.build_instances(par);
-                    let uniform = SceneUniform::from_state(
-                        self.sim_time,
-                        wind_val,
-                        r.aspect(),
-                        par,
-                        r.tier.quality_level(),
-                        self.cfg.distant_mystery_glow,
-                        &light,
-                        [
-                            self.cursor_norm.0,
-                            self.cursor_norm.1,
-                            self.entities.castle_glow,
-                            if self.wind.is_idle() { 0.0 } else { 1.0 },
-                        ],
-                        [
-                            self.entities.shooting_star_origin[0],
-                            self.entities.shooting_star_origin[1],
-                            self.entities.shooting_star_t,
-                            if self.entities.shooting_star_t > 0.0 { 1.0 } else { 0.0 },
-                        ],
-                        self.distant.sky_event,
-                        self.wind.packed_impulses(),
-                    );
-                    Some(r.render(&uniform, &dist_insts, &instances))
-                } else {
-                    None
-                };
-
+                let render_res = self
+                    .renderer
+                    .as_mut()
+                    .map(|r| r.render(&self.pond, &light, self.cfg.distant_mystery_glow));
                 if let Some(Err(err)) = render_res {
                     match err {
                         SurfaceError::Lost | SurfaceError::Outdated => {
@@ -529,10 +496,14 @@ impl ApplicationHandler for App {
             self.last_status_check = now;
             if self.cfg.pause_on_fullscreen && self.wallpaper_mode {
                 self.fullscreen_paused = platform::should_pause_for_fullscreen();
+                if self.fullscreen_paused {
+                    self.pond.release();
+                }
             } else {
                 self.fullscreen_paused = false;
             }
             self.on_battery = platform::is_on_battery();
+            self.pond.garden.refresh_day();
         }
 
         if self.user_paused || self.fullscreen_paused {
@@ -569,8 +540,8 @@ fn main() {
             1280,
             720,
             cfg.adapter_preference,
-            24,
-            9.5,
+            cli.demo_fps,
+            24.5,
             cfg.distant_mystery_glow,
         ) {
             Ok((info, tier, count)) => {
